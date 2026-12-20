@@ -1,4 +1,17 @@
+import os
 from pathlib import Path
+
+
+_PROTECTED_NAMES = {
+    ".git", ".env", ".ssh", ".codex", ".agents", "agents.md",
+    "agent.toml", "agent.yaml", "agent.yml", "agent.json",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+}
+_KEY_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".ppk")
+# Windows also recognizes superscript 1, 2 and 3 in COM and LPT names.
+_WINDOWS_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
+    prefix + digit for prefix in ("com", "lpt") for digit in "123456789\xb9\xb2\xb3"
+}
 
 
 def resolve_workspace(workspace: str | Path) -> Path:
@@ -11,6 +24,28 @@ def resolve_workspace(workspace: str | Path) -> Path:
     return base_dir
 
 
+def _check_path(base_dir: Path, path: Path) -> None:
+    if not path.is_relative_to(base_dir):
+        raise PermissionError("Path is outside the workspace")
+
+    for part in path.relative_to(base_dir).parts:
+        if part == "..":
+            continue
+        name = part.casefold()
+        if os.name == "nt":
+            # Windows treats device names with extensions as devices too.
+            stem = name.partition(".")[0].rstrip(" ")
+            if ":" in name or name.endswith((" ", ".")) or stem in _WINDOWS_DEVICES:
+                raise PermissionError("Restricted Windows path")
+
+        if (
+            name in _PROTECTED_NAMES
+            or name.startswith(".env.")
+            or name.endswith(_KEY_EXTENSIONS)
+        ):
+            raise PermissionError("Protected workspace path")
+
+
 def resolve_safe_path(workspace: str | Path, user_path: str | Path) -> Path:
     base_dir = resolve_workspace(workspace)
     raw_path = str(user_path)
@@ -18,15 +53,16 @@ def resolve_safe_path(workspace: str | Path, user_path: str | Path) -> Path:
         raise ValueError("Path must not be blank or contain a null byte")
 
     path = Path(raw_path)
-    # On Windows, reject other drives and UNC shares before filesystem access.
-    if path.drive and path.drive.casefold() != base_dir.drive.casefold():
-        raise PermissionError("Path is outside the workspace")
+    if path.drive and not path.root:
+        raise PermissionError("Drive-relative paths are not allowed")
 
+    # Check both the requested name and the destination of any symbolic links.
+    candidate = base_dir / path
+    _check_path(base_dir, candidate)
     try:
-        target = (base_dir / path).resolve(strict=False)
+        target = candidate.resolve(strict=False)
     except (OSError, RuntimeError) as error:
         raise PermissionError("Cannot verify path inside the workspace") from error
 
-    if not target.is_relative_to(base_dir):
-        raise PermissionError("Path is outside the workspace")
+    _check_path(base_dir, target)
     return target

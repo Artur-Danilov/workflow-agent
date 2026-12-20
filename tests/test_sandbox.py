@@ -70,12 +70,93 @@ def test_absolute_path_outside_workspace(tmp_path: Path) -> None:
         resolve_safe_path(workspace, tmp_path / "secret.txt")
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".git", ".git/config", ".git/HEAD", "repo/.git/hooks/pre-commit",
+        ".env", "app/.env.local", "AGENTS.md", ".codex/config.toml",
+        ".agents/settings.json", "agent.yaml", "keys/private.pem",
+        "server.key", "cert.p12", "id_ed25519", ".ssh/config",
+    ],
+)
+def test_protected_path(tmp_path: Path, name: str) -> None:
+    with pytest.raises(PermissionError, match="Protected workspace path"):
+        resolve_safe_path(tmp_path, name)
+
+
+@pytest.mark.parametrize(
+    "name", [".gitignore", ".github/info.md", ".environment", "key.txt"]
+)
+def test_similar_names_are_allowed(tmp_path: Path, name: str) -> None:
+    assert resolve_safe_path(tmp_path, name) == tmp_path.resolve() / name
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows path syntax")
 def test_other_drive_and_unc_share(tmp_path: Path) -> None:
     drive = "D:" if tmp_path.drive.upper() == "C:" else "C:"
     for path in (drive + r"\secret.txt", r"\\server\share\secret.txt"):
         with pytest.raises(PermissionError):
             resolve_safe_path(tmp_path, path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path syntax")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "/secret.txt", r"\secret.txt", r"..\../secret.txt", r"repo\.GiT/config",
+        ".ENV", "keys/PRIVATE.PEM", ".git.", ".env ", "file.txt:hidden",
+        "CON", "nul.txt", "sub/PRN", "AUX", "COM1", "LPT9.log",
+        "sub/CONOUT$/file.txt", "COM\xb2.txt",
+    ],
+)
+def test_restricted_windows_path(tmp_path: Path, name: str) -> None:
+    with pytest.raises(PermissionError):
+        resolve_safe_path(tmp_path, name)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path syntax")
+def test_drive_relative_path(tmp_path: Path) -> None:
+    with pytest.raises(PermissionError, match="Drive-relative"):
+        resolve_safe_path(tmp_path, tmp_path.drive + "secret.txt")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path syntax")
+def test_mixed_separators_inside_workspace(tmp_path: Path) -> None:
+    target = resolve_safe_path(tmp_path, r"docs\sub/../report.txt")
+    assert target == tmp_path.resolve() / "docs" / "report.txt"
+
+
+def create_symlink(target: Path, link: Path) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=target.is_dir())
+    except OSError as error:
+        if os.name == "nt" and error.winerror == 1314:
+            pytest.skip("Windows requires permission to create symbolic links")
+        raise
+
+
+@pytest.mark.parametrize(
+    ("target", "link"), [(".env", "report.txt"), ("notes.txt", ".env")]
+)
+def test_protected_symlink(tmp_path: Path, target: str, link: str) -> None:
+    (tmp_path / target).touch()
+    create_symlink(tmp_path / target, tmp_path / link)
+    with pytest.raises(PermissionError, match="Protected workspace path"):
+        resolve_safe_path(tmp_path, link)
+
+
+def test_link_to_protected_directory(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    create_symlink(tmp_path / ".git", tmp_path / "alias")
+    with pytest.raises(PermissionError, match="Protected workspace path"):
+        resolve_safe_path(tmp_path, "alias/config")
+
+
+def test_safe_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "report.txt"
+    target.touch()
+    create_symlink(target, tmp_path / "link")
+    assert resolve_safe_path(tmp_path, "link") == target.resolve()
 
 
 @pytest.mark.parametrize(
@@ -91,12 +172,7 @@ def test_external_symlink(tmp_path: Path, is_directory: bool, name: str) -> None
     else:
         outside.touch()
 
-    try:
-        os.symlink(outside, workspace / "link", target_is_directory=is_directory)
-    except OSError as error:
-        if os.name == "nt" and error.winerror == 1314:
-            pytest.skip("Windows requires permission to create symbolic links")
-        raise
+    create_symlink(outside, workspace / "link")
 
     with pytest.raises(PermissionError, match="outside the workspace"):
         resolve_safe_path(workspace, name)
