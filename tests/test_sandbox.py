@@ -10,6 +10,25 @@ def test_resolve_workspace(tmp_path: Path) -> None:
     assert resolve_workspace(str(tmp_path)) == tmp_path.resolve()
 
 
+@pytest.mark.parametrize("workspace", ["", "   ", "\t", "work\x00space"])
+def test_invalid_workspace_string(workspace: str) -> None:
+    with pytest.raises(ValueError):
+        resolve_workspace(workspace)
+
+
+def test_workspace_cannot_be_filesystem_root(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        resolve_workspace(tmp_path.anchor)
+
+
+@pytest.mark.parametrize("value", [None, 42, 1.5, True, [], {}])
+def test_invalid_path_type(tmp_path: Path, value: object) -> None:
+    with pytest.raises(TypeError):
+        resolve_workspace(value)
+    with pytest.raises(TypeError):
+        resolve_safe_path(tmp_path, value)
+
+
 @pytest.mark.parametrize("kind", ["missing", "file"])
 def test_invalid_workspace(tmp_path: Path, kind: str) -> None:
     workspace = tmp_path / "work"
@@ -32,9 +51,10 @@ def test_existing_file(tmp_path: Path, name: str) -> None:
     assert resolve_safe_path(tmp_path, file) == file.resolve()
 
 
-def test_new_file(tmp_path: Path) -> None:
-    target = resolve_safe_path(tmp_path, Path("new.txt"))
-    assert target == tmp_path.resolve() / "new.txt"
+@pytest.mark.parametrize("name", ["new.txt", "missing/sub/new.txt"])
+def test_new_file(tmp_path: Path, name: str) -> None:
+    target = resolve_safe_path(tmp_path, Path(name))
+    assert target == tmp_path.resolve() / name
     assert not target.exists()
 
 
@@ -157,6 +177,67 @@ def test_safe_symlink(tmp_path: Path) -> None:
     target.touch()
     create_symlink(target, tmp_path / "link")
     assert resolve_safe_path(tmp_path, "link") == target.resolve()
+
+
+@pytest.mark.parametrize("name", ["link", "link/new.txt"])
+def test_broken_symlink(tmp_path: Path, name: str) -> None:
+    target = tmp_path / "target"
+    if name == "link":
+        target.touch()
+        create_symlink(target, tmp_path / "link")
+        target.unlink()
+    else:
+        target.mkdir()
+        create_symlink(target, tmp_path / "link")
+        target.rmdir()
+
+    with pytest.raises(PermissionError):
+        resolve_safe_path(tmp_path, name)
+    assert not target.exists()
+
+
+def test_symlink_loop(tmp_path: Path) -> None:
+    create_symlink(tmp_path / "second", tmp_path / "first")
+    create_symlink(tmp_path / "first", tmp_path / "second")
+    with pytest.raises(PermissionError):
+        resolve_safe_path(tmp_path, "first")
+
+
+@pytest.mark.parametrize(
+    ("name", "allowed"),
+    [("work/notes.txt", True), ("work/.env", False), ("outside.txt", False)],
+)
+def test_symlink_chain(tmp_path: Path, name: str, allowed: bool) -> None:
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    target = tmp_path / name
+    target.touch()
+    create_symlink(target, workspace / "first")
+    create_symlink(workspace / "first", workspace / "second")
+
+    if allowed:
+        assert resolve_safe_path(workspace, "second") == target.resolve()
+    else:
+        with pytest.raises(PermissionError):
+            resolve_safe_path(workspace, "second")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junctions")
+def test_windows_junction(tmp_path: Path) -> None:
+    import _winapi
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    docs = workspace / "docs"
+    docs.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _winapi.CreateJunction(str(docs), str(workspace / "inside"))
+    _winapi.CreateJunction(str(outside), str(workspace / "external"))
+
+    assert resolve_safe_path(workspace, "inside/new.txt") == docs.resolve() / "new.txt"
+    with pytest.raises(PermissionError):
+        resolve_safe_path(workspace, "external/new.txt")
 
 
 @pytest.mark.parametrize(

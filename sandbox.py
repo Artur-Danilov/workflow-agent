@@ -14,9 +14,21 @@ _WINDOWS_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
 }
 
 
+def _validate_path(value: str | Path) -> Path:
+    if not isinstance(value, (str, Path)):
+        raise TypeError("Expected a string or Path")
+    raw = str(value)
+    if not raw.strip() or "\x00" in raw:
+        raise ValueError("Path must not be blank or contain a null byte")
+    return Path(value)
+
+
 def resolve_workspace(workspace: str | Path) -> Path:
+    path = _validate_path(workspace)
     try:
-        base_dir = Path(workspace).resolve(strict=True)
+        base_dir = path.resolve(strict=True)
+        if base_dir == base_dir.parent:
+            raise ValueError("Workspace cannot be a filesystem root")
         if not base_dir.is_dir():
             raise ValueError("Workspace must be a directory")
     except (OSError, RuntimeError) as error:
@@ -46,23 +58,30 @@ def _check_path(base_dir: Path, path: Path) -> None:
             raise PermissionError("Protected workspace path")
 
 
+def _resolve_entry(path: Path) -> Path:
+    # lstat sees a dangling link even when its destination does not exist.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return path.resolve(strict=False)
+    return path.resolve(strict=True)
+
+
 def resolve_safe_path(workspace: str | Path, user_path: str | Path) -> Path:
     base_dir = resolve_workspace(workspace)
-    raw_path = str(user_path)
-    if not raw_path.strip() or "\x00" in raw_path:
-        raise ValueError("Path must not be blank or contain a null byte")
-
-    path = Path(raw_path)
+    path = _validate_path(user_path)
     if path.drive and not path.root:
         raise PermissionError("Drive-relative paths are not allowed")
 
-    # Check both the requested name and the destination of any symbolic links.
     candidate = base_dir / path
     _check_path(base_dir, candidate)
-    try:
-        target = candidate.resolve(strict=False)
-    except (OSError, RuntimeError) as error:
-        raise PermissionError("Cannot verify path inside the workspace") from error
 
-    _check_path(base_dir, target)
+    # Check each parent before allowing a new file beneath it.
+    target = base_dir
+    for part in candidate.relative_to(base_dir).parts:
+        try:
+            target = target.parent if part == ".." else _resolve_entry(target / part)
+        except (OSError, RuntimeError) as error:
+            raise PermissionError("Cannot verify path inside the workspace") from error
+        _check_path(base_dir, target)
     return target
