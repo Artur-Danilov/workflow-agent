@@ -3,7 +3,71 @@ from pathlib import Path
 
 import pytest
 
-from sandbox import resolve_safe_path, resolve_workspace
+from sandbox import resolve_safe_path, resolve_workspace, validate_tool_path
+
+
+@pytest.mark.parametrize(
+    "raw", ["x", "Отчеты/Итоги года.txt", "a/b/c/d/e/f/g/h", "COM10.txt"]
+)
+def test_tool_path_preserves_input(raw: str) -> None:
+    assert validate_tool_path(raw) == raw
+
+
+def test_tool_path_utf8_limits() -> None:
+    component = "я" * 50
+    path = f"{component}/{component}/" + "я" * 19
+    assert len(path.encode("utf-8")) == 240
+    assert validate_tool_path(path) == path
+    with pytest.raises(ValueError):
+        validate_tool_path(path + "a")
+    with pytest.raises(ValueError):
+        validate_tool_path(component + "a")
+
+
+@pytest.mark.parametrize("raw", [None, 42, Path("file.txt")])
+def test_tool_path_requires_string(raw: object) -> None:
+    with pytest.raises(TypeError):
+        validate_tool_path(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "", "a" * 241, "a/b/c/d/e/f/g/h/i", "file\x00.txt", "a\nb", "a\x7fb",
+        "a\x85b", "a\u202eb", "\ud800", "\udfff",
+    ],
+)
+def test_invalid_tool_path(raw: str) -> None:
+    with pytest.raises(ValueError):
+        validate_tool_path(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        ".", "..", "  ", "./a", "a/./b", "a/../b", "a//b", "a/", "/a",
+        r"\file", r"a\b", "D:file", "D:/file", r"\\server\share\file",
+        "//server/share/file", r"\\?\C:\file", "file.txt:hidden", "dir./a",
+        "dir /a", "CON", "sub/nul.txt", "LPT9.log", "cOm\xb2.txt", "aux .txt",
+        "CONIN$", "conout$/file", "a<b", "a>b", 'a"b', "a|b", "a?b", "a*b",
+    ],
+)
+def test_restricted_tool_path_on_any_platform(raw: str) -> None:
+    with pytest.raises(PermissionError):
+        validate_tool_path(raw)
+
+
+def test_absolute_workspace_path_is_not_a_tool_path(tmp_path: Path) -> None:
+    target = tmp_path / "report.txt"
+    assert resolve_safe_path(tmp_path, str(target)) == target.resolve()
+    with pytest.raises(PermissionError):
+        validate_tool_path(str(target))
+
+
+def test_tool_path_still_requires_workspace_check(tmp_path: Path) -> None:
+    name = validate_tool_path(".env.example")
+    with pytest.raises(PermissionError, match="Protected workspace path"):
+        resolve_safe_path(tmp_path, name)
 
 
 def test_resolve_workspace(tmp_path: Path) -> None:

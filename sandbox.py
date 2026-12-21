@@ -1,4 +1,5 @@
 import os
+import unicodedata
 from pathlib import Path
 
 
@@ -36,6 +37,37 @@ def resolve_workspace(workspace: str | Path) -> Path:
     return base_dir
 
 
+def _check_windows_name(name: str) -> None:
+    # Windows treats device names with extensions as devices too.
+    stem = name.partition(".")[0].rstrip(" ").casefold()
+    if ":" in name or name.endswith((" ", ".")) or stem in _WINDOWS_DEVICES:
+        raise PermissionError("Restricted Windows path")
+
+
+def validate_tool_path(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise TypeError("Tool path must be a string")
+    if not raw or len(raw) > 240:
+        raise ValueError("Tool path must be 1 to 240 UTF-8 bytes")
+
+    # Check the original spelling before Path can collapse dots or separators.
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+        raise ValueError("Invalid character in tool path")
+    if len(raw.encode("utf-8")) > 240:
+        raise ValueError("Tool path must be 1 to 240 UTF-8 bytes")
+
+    parts = raw.split("/")
+    if len(parts) > 8:
+        raise ValueError("Tool path exceeds 8 components")
+    for part in parts:
+        if part in {"", ".", ".."} or any(char in '<>"\\|?*' for char in part):
+            raise PermissionError("Restricted tool path")
+        if len(part.encode("utf-8")) > 100:
+            raise ValueError("Tool path component exceeds 100 UTF-8 bytes")
+        _check_windows_name(part)
+    return raw
+
+
 def _check_path(base_dir: Path, path: Path) -> None:
     if not path.is_relative_to(base_dir):
         raise PermissionError("Path is outside the workspace")
@@ -43,13 +75,10 @@ def _check_path(base_dir: Path, path: Path) -> None:
     for part in path.relative_to(base_dir).parts:
         if part == "..":
             continue
-        name = part.casefold()
         if os.name == "nt":
-            # Windows treats device names with extensions as devices too.
-            stem = name.partition(".")[0].rstrip(" ")
-            if ":" in name or name.endswith((" ", ".")) or stem in _WINDOWS_DEVICES:
-                raise PermissionError("Restricted Windows path")
+            _check_windows_name(part)
 
+        name = part.casefold()
         if (
             name in _PROTECTED_NAMES
             or name.startswith(".env.")
