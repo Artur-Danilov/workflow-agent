@@ -37,7 +37,15 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q -rs
 ```
 
-Если Windows не разрешает создание символических ссылок (`WinError 1314`), затронутые тесты автоматически пропускаются, а причина видна в выводе благодаря флагу `-rs`.
+На Linux и macOS (bash):
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q -rs
+```
+
+Если Windows не разрешает создание символических ссылок (`WinError 1314`), затронутые тесты автоматически пропускаются, а причина видна в выводе благодаря флагу `-rs`. На Linux и macOS тесты синтаксиса путей Windows и Windows junctions пропускаются штатно; запускать тесты на POSIX следует от обычного пользователя (без прав `root`), чтобы срабатывала проверка read-only файла SQLite.
 
 ## Безопасность и ограничения
 

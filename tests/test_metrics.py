@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import stat
 import subprocess
@@ -442,16 +443,18 @@ def test_t33_second_process_lock_and_hard_kill_crash_recovery(tmp_path: Path) ->
         assert proc.returncode == 42
 
     # 2. Real hard-kill test: child holds lock with active running run/step/call, then is killed forcibly.
+    ready_tmp = tmp_path / "child_ready.tmp"
     ready_file = tmp_path / "child_ready.txt"
     crash_code = (
-        "import pathlib, sys, time\n"
+        "import os, pathlib, sys, time\n"
         f"sys.path.insert(0, {module_dir!r})\n"
         "import metrics\n"
         f"s = metrics.open_metrics({str(db_path)!r})\n"
         "rid = metrics.start_run(s.db, 'cli_mock', 'gpt-test-1', 'a')\n"
         "metrics.record_plan(s.db, rid, ('git_status', 'create_file'))\n"
         "cid = metrics.begin_call(s.db, rid, 1, 'git_status', 1)\n"
-        f"pathlib.Path({str(ready_file)!r}).write_text(f'{{rid}},{{cid}}', encoding='utf-8')\n"
+        f"pathlib.Path({str(ready_tmp)!r}).write_text(f'{{rid}},{{cid}}', encoding='utf-8')\n"
+        f"os.replace({str(ready_tmp)!r}, {str(ready_file)!r})\n"
         "time.sleep(30)\n"
     )
     child = subprocess.Popen(
@@ -483,8 +486,18 @@ def test_t33_second_process_lock_and_hard_kill_crash_recovery(tmp_path: Path) ->
             child.kill()
             child.wait(timeout=5)
 
-    # OS must have released the file lock; open_metrics recovers all running rows and skips pending steps.
-    with open_metrics(db_path) as session:
+    # OS must release the file lock; on Windows kernel teardown after kill() can lag briefly.
+    reopen_deadline = time.monotonic() + (2.0 if os.name == "nt" else 0.0)
+    while True:
+        try:
+            session = open_metrics(db_path)
+            break
+        except SessionLockError:
+            if os.name != "nt" or time.monotonic() >= reopen_deadline:
+                raise
+            time.sleep(0.05)
+
+    with session:
         db = session.db
         assert db.execute("SELECT COUNT(*) FROM runs WHERE status = 'running'").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM steps WHERE status = 'running'").fetchone()[0] == 0
@@ -577,12 +590,13 @@ def test_t33_abort_run_rollback_busy_readonly_and_ctrl_c_cleanup(
         blocker.close()
 
     # Read-only DB file must reject writes cleanly and release lock.
+    original_mode = stat.S_IMODE(db_path.stat().st_mode)
     db_path.chmod(stat.S_IREAD)
     try:
         with pytest.raises(sqlite3.OperationalError):
             open_metrics(db_path)
     finally:
-        db_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        db_path.chmod(original_mode)
 
 
 # Six operations, separate error run, and secret/raw data exclusion across DB, journal, and stdio.

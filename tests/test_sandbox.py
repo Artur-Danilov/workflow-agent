@@ -158,9 +158,10 @@ def test_absolute_path_outside_workspace(tmp_path: Path) -> None:
     "name",
     [
         ".git", ".git/config", ".git/HEAD", "repo/.git/hooks/pre-commit",
-        ".env", "app/.env.local", "AGENTS.md", ".codex/config.toml",
-        ".agents/settings.json", "agent.yaml", "keys/private.pem",
-        "server.key", "cert.p12", "id_ed25519", ".ssh/config",
+        "repo/.GiT/config", ".env", ".ENV", "app/.env.local", "app/.ENV.LOCAL",
+        "AGENTS.md", "agents.md", ".codex/config.toml", ".agents/settings.json",
+        "agent.yaml", "keys/private.pem", "keys/PRIVATE.PEM",
+        "server.key", "SERVER.KEY", "cert.p12", "id_ed25519", ".ssh/config",
     ],
 )
 def test_protected_path(tmp_path: Path, name: str) -> None:
@@ -188,7 +189,7 @@ def test_other_drive_and_unc_share(tmp_path: Path) -> None:
     "name",
     [
         "/secret.txt", r"\secret.txt", r"..\../secret.txt", r"repo\.GiT/config",
-        ".ENV", "keys/PRIVATE.PEM", ".git.", ".env ", "file.txt:hidden",
+        ".git.", ".env ", "file.txt:hidden",
         "CON", "nul.txt", "sub/PRN", "AUX", "COM1", "LPT9.log",
         "sub/CONOUT$/file.txt", "COM\xb2.txt",
     ],

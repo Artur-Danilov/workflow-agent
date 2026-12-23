@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import io
 import os
+import select
+import signal
 import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -109,6 +113,58 @@ class _FakeProcess:
 
     def kill(self) -> None:
         self.terminated = True
+
+
+@contextlib.contextmanager
+def _use_fake_git_process(
+    monkeypatch: pytest.MonkeyPatch,
+    factory: Callable[..., _FakeProcess],
+) -> Iterator[None]:
+    real_terminate = tools._terminate_process
+
+    def safe_terminate(proc: subprocess.Popen[bytes], *, force_group: bool = False) -> None:
+        if isinstance(proc, _FakeProcess):
+            proc.terminate()
+            return
+        real_terminate(proc, force_group=force_group)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tools.subprocess, "Popen", factory)
+        mp.setattr(tools, "_terminate_process", safe_terminate)
+        yield
+
+
+def _wait_for_path(path: Path, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return path.exists()
+
+
+def _spawn_stderr_hang(
+    real_popen: type[subprocess.Popen[bytes]],
+    ready_file: Path,
+    marker: str,
+    started_procs: list[subprocess.Popen[bytes]],
+    ready_flags: list[bool],
+    kwargs: dict[str, object],
+) -> subprocess.Popen[bytes]:
+    ready_tmp = ready_file.with_suffix(".tmp")
+    code = (
+        "import os, pathlib, sys, time\n"
+        f"sys.stderr.write({marker!r})\n"
+        "sys.stderr.flush()\n"
+        f"pathlib.Path({str(ready_tmp)!r}).write_text('1', encoding='utf-8')\n"
+        f"os.replace({str(ready_tmp)!r}, {str(ready_file)!r})\n"
+        "time.sleep(30)\n"
+    )
+    proc = real_popen(
+        [sys.executable, "-c", code],
+        **{k: v for k, v in kwargs.items() if k != "env"},  # type: ignore[arg-type]
+    )
+    started_procs.append(proc)
+    ready_flags.append(_wait_for_path(ready_file, timeout=1.0))
+    return proc
 
 
 # --- T21: read_text and terminal escaping ---
@@ -513,9 +569,9 @@ def test_t24_git_ownership_vs_generic_exit_128(
         stderr = f"fatal: detected dubious ownership in repository at '{secret_path}'\n".encode("utf-8")
         return _FakeProcess(b"", stderr, 128)
 
-    monkeypatch.setattr(tools.subprocess, "Popen", fake_popen_ownership)
-    with pytest.raises(ToolError) as exc_info:
-        git_status(repo, time.monotonic() + 5.0)
+    with _use_fake_git_process(monkeypatch, fake_popen_ownership):
+        with pytest.raises(ToolError) as exc_info:
+            git_status(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "git_ownership"
     assert exc_info.value.exit_code == 128
     assert exc_info.value.bytes_out > 0
@@ -531,9 +587,9 @@ def test_t24_git_ownership_vs_generic_exit_128(
         calls += 1
         return _FakeProcess(b"", b"fatal: not a git repository (SECRET_STDERR_T24)\n", 128)
 
-    monkeypatch.setattr(tools.subprocess, "Popen", fake_popen_other_128)
-    with pytest.raises(ToolError) as exc_info:
-        git_status(repo, time.monotonic() + 5.0)
+    with _use_fake_git_process(monkeypatch, fake_popen_other_128):
+        with pytest.raises(ToolError) as exc_info:
+            git_status(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "git_exit"
     assert exc_info.value.exit_code == 128
     assert "SECRET_STDERR_T24" not in str(exc_info.value)
@@ -554,57 +610,56 @@ def test_t25_t26_git_timeout_limit_incomplete_and_secret_marker(
 
     # 1. Timeout with secret in stderr.
     started_procs: list[subprocess.Popen[bytes]] = []
+    hang_ready = tmp_path / "hang_ready.txt"
+    hang_ready_flags: list[bool] = []
 
     def spawn_hang(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
-        code = (
-            "import sys, time; "
-            f"sys.stderr.write({secret_marker!r}); sys.stderr.flush(); "
-            "time.sleep(5)"
-        )
-        proc = real_popen([sys.executable, "-c", code], **{k: v for k, v in kwargs.items() if k != "env"})
-        started_procs.append(proc)
-        return proc
+        return _spawn_stderr_hang(real_popen, hang_ready, secret_marker, started_procs, hang_ready_flags, kwargs)
 
-    monkeypatch.setattr(tools.subprocess, "Popen", spawn_hang)
-    t0 = time.monotonic()
-    with pytest.raises(ToolError) as exc_info:
-        git_status(repo, time.monotonic() + 0.3)
-    elapsed = time.monotonic() - t0
-    assert exc_info.value.reason == "timeout"
-    assert exc_info.value.bytes_out >= len(secret_marker)
-    assert exc_info.value.truncated is False
-    assert secret_marker not in str(exc_info.value)
-    assert elapsed < 2.0
-    assert started_procs[-1].poll() is not None
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(tools.subprocess, "Popen", spawn_hang)
+            t0 = time.monotonic()
+            with pytest.raises(ToolError) as exc_info:
+                git_status(repo, time.monotonic() + 1.5)
+            elapsed = time.monotonic() - t0
+        assert hang_ready_flags == [True], "Child did not flush stderr before deadline"
+        assert exc_info.value.reason == "timeout"
+        assert exc_info.value.bytes_out >= len(secret_marker)
+        assert exc_info.value.truncated is False
+        assert secret_marker not in str(exc_info.value)
+        assert elapsed < 4.0
+        assert started_procs[-1].poll() is not None
 
-    # 2. Flooded stdout + stderr over limits with secret marker.
-    def spawn_flood(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
-        code = (
-            "import sys; "
-            f"sys.stderr.write({secret_marker!r} + 'E' * 25000); sys.stderr.flush(); "
-            "sys.stdout.write('A' * 200000); sys.stdout.flush()"
-        )
-        proc = real_popen([sys.executable, "-c", code], **{k: v for k, v in kwargs.items() if k != "env"})
-        started_procs.append(proc)
-        return proc
+        # 2. Flooded stdout + stderr over limits with secret marker.
+        def spawn_flood(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            code = (
+                "import sys; "
+                f"sys.stderr.write({secret_marker!r} + 'E' * 25000); sys.stderr.flush(); "
+                "sys.stdout.write('A' * 200000); sys.stdout.flush()"
+            )
+            proc = real_popen([sys.executable, "-c", code], **{k: v for k, v in kwargs.items() if k != "env"})
+            started_procs.append(proc)
+            return proc
 
-    monkeypatch.setattr(tools.subprocess, "Popen", spawn_flood)
-    with pytest.raises(ToolError) as exc_info:
-        git_status(repo, time.monotonic() + 5.0)
-    assert exc_info.value.reason == "limit"
-    assert exc_info.value.truncated is True
-    assert exc_info.value.bytes_out > GIT_MAX_STDERR_BYTES
-    assert secret_marker not in str(exc_info.value)
-    assert started_procs[-1].poll() is not None
+        with monkeypatch.context() as mp:
+            mp.setattr(tools.subprocess, "Popen", spawn_flood)
+            with pytest.raises(ToolError) as exc_info:
+                git_status(repo, time.monotonic() + 5.0)
+        assert exc_info.value.reason == "limit"
+        assert exc_info.value.truncated is True
+        assert exc_info.value.bytes_out > GIT_MAX_STDERR_BYTES
+        assert secret_marker not in str(exc_info.value)
+        assert started_procs[-1].poll() is not None
+    finally:
+        for proc in started_procs:
+            if proc.poll() is None:
+                tools._terminate_process(proc, force_group=True)
 
     # 3. Incomplete porcelain output without trailing NUL.
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
-        lambda *a, **kw: _FakeProcess(b" M file.txt", b"", 0),
-    )
-    with pytest.raises(ToolError) as exc_info:
-        git_status(repo, time.monotonic() + 5.0)
+    with _use_fake_git_process(monkeypatch, lambda *a, **kw: _FakeProcess(b" M file.txt", b"", 0)):
+        with pytest.raises(ToolError) as exc_info:
+            git_status(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "git_exit"
 
 
@@ -644,25 +699,59 @@ def test_t25_bounded_wait_when_grandchild_holds_pipe(
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     real_popen = subprocess.Popen
+    gc_ready_file = tmp_path / "grandchild_pipe.ready"
+    gc_ready_tmp = tmp_path / "grandchild_pipe.ready.tmp"
+    gc_stop_file = tmp_path / "grandchild_pipe.stop"
+    spawned: list[subprocess.Popen[bytes]] = []
 
     def spawn_with_grandchild(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
-        code = (
-            "import subprocess, sys; "
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2.5)']); "
-            "sys.stdout.write('ok')"
+        gc_code = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(gc_ready_tmp)!r}).write_text('1', encoding='utf-8')\n"
+            f"os.replace({str(gc_ready_tmp)!r}, {str(gc_ready_file)!r})\n"
+            f"stop = pathlib.Path({str(gc_stop_file)!r})\n"
+            "end = time.monotonic() + 15.0\n"
+            "while not stop.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.05)\n"
         )
-        return real_popen(
+        code = (
+            "import pathlib, subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-c', {gc_code!r}])\n"
+            f"p = pathlib.Path({str(gc_ready_file)!r})\n"
+            "deadline = time.monotonic() + 1.0\n"
+            "while not p.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "sys.stdout.write('ok')\n"
+            "sys.stdout.flush()\n"
+        )
+        proc = real_popen(
             [sys.executable, "-c", code],
             **{k: v for k, v in kwargs.items() if k != "env"},
         )
+        spawned.append(proc)
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return proc
 
-    monkeypatch.setattr(tools.subprocess, "Popen", spawn_with_grandchild)
-    t0 = time.monotonic()
-    with pytest.raises(ToolError) as exc_info:
-        git_status(repo, time.monotonic() + 1.5)
-    elapsed = time.monotonic() - t0
-    assert exc_info.value.reason == "timeout"
-    assert elapsed < 2.0
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(tools.subprocess, "Popen", spawn_with_grandchild)
+            t0 = time.monotonic()
+            with pytest.raises(ToolError) as exc_info:
+                git_status(repo, time.monotonic() + 1.8)
+            elapsed = time.monotonic() - t0
+        assert gc_ready_file.exists(), "Grandchild did not start and hold inherited pipe"
+        assert spawned[-1].poll() == 0, "Parent process did not exit cleanly before pipe hold check"
+        assert exc_info.value.reason == "timeout"
+        assert exc_info.value.bytes_out >= 2
+        assert elapsed < 4.0
+    finally:
+        gc_stop_file.write_text("stop", encoding="utf-8")
+        for proc in spawned:
+            if proc.poll() is None:
+                tools._terminate_process(proc, force_group=True)
 
 
 def test_t26_git_success_hides_stderr_secret(
@@ -672,12 +761,11 @@ def test_t26_git_success_hides_stderr_secret(
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     secret = "SECRET_WARNING_T26"
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
+    with _use_fake_git_process(
+        monkeypatch,
         lambda *a, **kw: _FakeProcess(b"?? a.txt\x00", secret.encode("utf-8"), 0),
-    )
-    res = git_status(repo, time.monotonic() + 5.0)
+    ):
+        res = git_status(repo, time.monotonic() + 5.0)
     assert res.changed == 0
     assert res.untracked == 1
     assert res.exit_code == 0
@@ -705,44 +793,31 @@ def test_t26_exact_output_boundaries_and_pipe_read_error_and_nan_deadline(
     exact_stdout = record * exact_count
     exact_stderr = b"w" * rem
     assert len(exact_stdout) + len(exact_stderr) == GIT_MAX_TOTAL_BYTES
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
-        lambda *a, **kw: _FakeProcess(exact_stdout, exact_stderr, 0),
-    )
-    ok_total = git_status(repo, time.monotonic() + 5.0)
+    with _use_fake_git_process(monkeypatch, lambda *a, **kw: _FakeProcess(exact_stdout, exact_stderr, 0)):
+        ok_total = git_status(repo, time.monotonic() + 5.0)
     assert ok_total.untracked == exact_count
     assert ok_total.bytes_out == GIT_MAX_TOTAL_BYTES
     assert ok_total.truncated is False
 
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
-        lambda *a, **kw: _FakeProcess(exact_stdout, exact_stderr + b"x", 0),
-    )
-    with pytest.raises(ToolError) as exc_info:
-        git_status(repo, time.monotonic() + 5.0)
+    with _use_fake_git_process(monkeypatch, lambda *a, **kw: _FakeProcess(exact_stdout, exact_stderr + b"x", 0)):
+        with pytest.raises(ToolError) as exc_info:
+            git_status(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "limit"
     assert exc_info.value.truncated is True
     assert exc_info.value.bytes_out == GIT_MAX_TOTAL_BYTES + 1
 
     # Exact stderr boundary: 16384 passes, 16385 fails with limit/truncated.
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
-        lambda *a, **kw: _FakeProcess(b"", b"e" * GIT_MAX_STDERR_BYTES, 0),
-    )
-    ok_err = git_status(repo, time.monotonic() + 5.0)
+    with _use_fake_git_process(monkeypatch, lambda *a, **kw: _FakeProcess(b"", b"e" * GIT_MAX_STDERR_BYTES, 0)):
+        ok_err = git_status(repo, time.monotonic() + 5.0)
     assert ok_err.bytes_out == GIT_MAX_STDERR_BYTES
     assert ok_err.truncated is False
 
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
+    with _use_fake_git_process(
+        monkeypatch,
         lambda *a, **kw: _FakeProcess(b"", b"e" * (GIT_MAX_STDERR_BYTES + 1), 0),
-    )
-    with pytest.raises(ToolError) as exc_info:
-        git_status(repo, time.monotonic() + 5.0)
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            git_status(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "limit"
     assert exc_info.value.truncated is True
     assert exc_info.value.bytes_out == GIT_MAX_STDERR_BYTES + 1
@@ -760,9 +835,9 @@ def test_t26_exact_output_boundaries_and_pipe_read_error_and_nan_deadline(
             super().__init__(b"", b"", 0)
             self.stdout = _BrokenStream()  # type: ignore[assignment]
 
-    monkeypatch.setattr(tools.subprocess, "Popen", lambda *a, **kw: _BrokenProc())
-    with pytest.raises(ToolError) as exc_info:
-        git_status(repo, time.monotonic() + 5.0)
+    with _use_fake_git_process(monkeypatch, lambda *a, **kw: _BrokenProc()):
+        with pytest.raises(ToolError) as exc_info:
+            git_status(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "io"
 
 
@@ -773,41 +848,73 @@ def test_t25_posix_process_group_termination(
     if os.name != "nt":
         repo = tmp_path / "repo"
         (repo / ".git").mkdir(parents=True)
-        pid_file = tmp_path / "grandchild.pid"
         real_popen = subprocess.Popen
+        r_fd, w_fd = os.pipe()
+        os.set_inheritable(w_fd, True)
+        w_open = True
+        spawned: list[subprocess.Popen[bytes]] = []
+        ready_received = False
+        eof_confirmed = False
 
         def spawn_group(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            nonlocal w_open, ready_received
+            gc_code = f"import os, time; os.write({w_fd}, b'R'); time.sleep(30)"
             code = (
-                "import pathlib, subprocess, sys, time; "
-                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
-                f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid)); "
-                "time.sleep(10)"
+                "import os, subprocess, sys, time; "
+                f"subprocess.Popen([sys.executable, '-c', {gc_code!r}], pass_fds=({w_fd},)); "
+                f"os.close({w_fd}); "
+                "time.sleep(30)"
             )
-            return real_popen(
-                [sys.executable, "-c", code],
-                **{k: v for k, v in kwargs.items() if k != "env"},
-            )
+            popen_kwargs = {k: v for k, v in kwargs.items() if k != "env"}
+            popen_kwargs["pass_fds"] = (w_fd,)
+            proc = real_popen([sys.executable, "-c", code], **popen_kwargs)  # type: ignore[call-overload]
+            spawned.append(proc)
+            os.close(w_fd)
+            w_open = False
+            readable, _, _ = select.select([r_fd], [], [], 1.0)
+            if readable:
+                ready_received = os.read(r_fd, 1) == b"R"
+            return proc
 
-        monkeypatch.setattr(tools.subprocess, "Popen", spawn_group)
-        with pytest.raises(ToolError) as exc_info:
-            git_status(repo, time.monotonic() + 0.6)
-        assert exc_info.value.reason == "timeout"
-        assert pid_file.exists(), "Grandchild PID file was not created"
-        gc_pid = int(pid_file.read_text().strip())
-        deadline_poll = time.monotonic() + 0.5
-        alive = True
-        while time.monotonic() < deadline_poll:
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(tools.subprocess, "Popen", spawn_group)
+                with pytest.raises(ToolError) as exc_info:
+                    git_status(repo, time.monotonic() + 1.5)
+            assert exc_info.value.reason == "timeout"
+            assert ready_received, "Grandchild did not signal readiness on inherited pipe"
+
+            # After process-group termination, grandchild must have exited and closed w_fd (EOF).
+            readable, _, _ = select.select([r_fd], [], [], 3.0)
+            assert readable == [r_fd], "Inherited pipe remained open after group termination"
+            assert os.read(r_fd, 1) == b""
+            eof_confirmed = True
+        finally:
+            if w_open:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
             try:
-                os.kill(gc_pid, 0)
-            except ProcessLookupError:
-                alive = False
-                break
-            time.sleep(0.02)
-        assert not alive
+                os.close(r_fd)
+            except OSError:
+                pass
+            for proc in spawned:
+                if not eof_confirmed or proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=2.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
         return
 
     # On Windows, verify the POSIX branch logic explicitly via mocked os.killpg.
     signals_sent: list[tuple[int, int]] = []
+    expected_sigterm = tools.signal.SIGTERM
 
     class _StubProc:
         pid = 4242
@@ -824,16 +931,18 @@ def test_t25_posix_process_group_termination(
         def kill(self) -> None:
             pass
 
-    monkeypatch.setattr(tools.os, "name", "posix")
-    monkeypatch.setattr(tools.signal, "SIGKILL", 9, raising=False)
-    monkeypatch.setattr(
-        tools.os,
-        "killpg",
-        lambda pid, sig: signals_sent.append((pid, sig)),
-        raising=False,
-    )
-    tools._terminate_process(_StubProc(), force_group=True)  # type: ignore[arg-type]
-    assert signals_sent == [(4242, tools.signal.SIGTERM), (4242, 9)]
+    with monkeypatch.context() as mp:
+        mp.setattr(tools.os, "name", "posix")
+        mp.setattr(tools.signal, "SIGKILL", 9, raising=False)
+        mp.setattr(
+            tools.os,
+            "killpg",
+            lambda pid, sig: signals_sent.append((pid, sig)),
+            raising=False,
+        )
+        tools._terminate_process(_StubProc(), force_group=True)  # type: ignore[arg-type]
+
+    assert signals_sent == [(4242, expected_sigterm), (4242, 9)]
 
 
 # --- T27: git_log ---
@@ -882,9 +991,9 @@ def test_t27_git_log_missing_head_and_malformed_lines(
         "".join(f"{good_sha}\t170000000{i}\n" for i in range(6)).encode("ascii"),
     ]
     for bad in bad_outputs:
-        monkeypatch.setattr(tools.subprocess, "Popen", lambda *a, _b=bad, **kw: _FakeProcess(_b, b"", 0))
-        with pytest.raises(ToolError) as exc_info:
-            git_log(empty_repo, time.monotonic() + 5.0)
+        with _use_fake_git_process(monkeypatch, lambda *a, _b=bad, **kw: _FakeProcess(_b, b"", 0)):
+            with pytest.raises(ToolError) as exc_info:
+                git_log(empty_repo, time.monotonic() + 5.0)
         assert exc_info.value.reason == "git_exit"
 
 
@@ -932,25 +1041,23 @@ def test_t27_git_log_extra_args_env_timeout_ownership_and_limits(
     assert exc_info.value.blocked is True
 
     secret = "SECRET_LOG_T27"
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
+    with _use_fake_git_process(
+        monkeypatch,
         lambda *a, **kw: _FakeProcess(b"", f"fatal: detected dubious ownership {secret}\n".encode("utf-8"), 128),
-    )
-    with pytest.raises(ToolError) as exc_info:
-        git_log(repo, time.monotonic() + 5.0)
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            git_log(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "git_ownership"
     assert exc_info.value.exit_code == 128
     assert secret not in str(exc_info.value)
 
     # Generic exit 128 without dubious ownership -> git_exit (T24 parity).
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
+    with _use_fake_git_process(
+        monkeypatch,
         lambda *a, **kw: _FakeProcess(b"", f"fatal: bad object HEAD ({secret})\n".encode("utf-8"), 128),
-    )
-    with pytest.raises(ToolError) as exc_info:
-        git_log(repo, time.monotonic() + 5.0)
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            git_log(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "git_exit"
     assert exc_info.value.exit_code == 128
     assert secret not in str(exc_info.value)
@@ -973,53 +1080,63 @@ def test_t27_git_log_extra_args_env_timeout_ownership_and_limits(
             raise KeyboardInterrupt()
         return real_wait(self, timeout)
 
-    monkeypatch.setattr(tools.subprocess, "Popen", spawn_log_sleeper)
-    monkeypatch.setattr(tools.threading.Event, "wait", interrupt_log_wait)
-    with pytest.raises(KeyboardInterrupt):
-        git_log(repo, time.monotonic() + 5.0)
-    assert spawned_log[-1].poll() is not None
-    monkeypatch.setattr(tools.threading.Event, "wait", real_wait)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(tools.subprocess, "Popen", spawn_log_sleeper)
+            mp.setattr(tools.threading.Event, "wait", interrupt_log_wait)
+            with pytest.raises(KeyboardInterrupt):
+                git_log(repo, time.monotonic() + 5.0)
+        assert spawned_log[-1].poll() is not None
 
-    # Timeout with secret marker in stderr (T25/T26 parity for git_log).
-    def spawn_hang(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
-        code = f"import sys, time; sys.stderr.write({secret!r}); sys.stderr.flush(); time.sleep(5)"
-        return real_popen([sys.executable, "-c", code], **{k: v for k, v in kwargs.items() if k != "env"})
+        # Timeout with secret marker in stderr (T25/T26 parity for git_log).
+        log_hang_ready = tmp_path / "log_hang_ready.txt"
+        log_hang_ready_flags: list[bool] = []
 
-    monkeypatch.setattr(tools.subprocess, "Popen", spawn_hang)
-    with pytest.raises(ToolError) as exc_info:
-        git_log(repo, time.monotonic() + 0.3)
-    assert exc_info.value.reason == "timeout"
-    assert exc_info.value.bytes_out >= len(secret)
-    assert secret not in str(exc_info.value)
+        def spawn_hang(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            return _spawn_stderr_hang(real_popen, log_hang_ready, secret, spawned_log, log_hang_ready_flags, kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(tools.subprocess, "Popen", spawn_hang)
+            t0 = time.monotonic()
+            with pytest.raises(ToolError) as exc_info:
+                git_log(repo, time.monotonic() + 1.5)
+            elapsed = time.monotonic() - t0
+        assert log_hang_ready_flags == [True], "Child did not flush stderr before deadline"
+        assert exc_info.value.reason == "timeout"
+        assert exc_info.value.bytes_out >= len(secret)
+        assert secret not in str(exc_info.value)
+        assert elapsed < 4.0
+        assert spawned_log[-1].poll() is not None
+    finally:
+        for proc in spawned_log:
+            if proc.poll() is None:
+                tools._terminate_process(proc, force_group=True)
 
     # Stderr boundary 16384 passes, 16385 fails with limit/truncated.
     valid_line = f"{'a' * 40}\t1700000000\n".encode("ascii")
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
+    with _use_fake_git_process(
+        monkeypatch,
         lambda *a, **kw: _FakeProcess(valid_line, b"e" * GIT_MAX_STDERR_BYTES, 0),
-    )
-    ok_commits, ok_bytes = git_log(repo, time.monotonic() + 5.0)
+    ):
+        ok_commits, ok_bytes = git_log(repo, time.monotonic() + 5.0)
     assert len(ok_commits) == 1
     assert ok_bytes == len(valid_line) + GIT_MAX_STDERR_BYTES
 
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
+    with _use_fake_git_process(
+        monkeypatch,
         lambda *a, **kw: _FakeProcess(valid_line, b"e" * (GIT_MAX_STDERR_BYTES + 1), 0),
-    )
-    with pytest.raises(ToolError) as exc_info:
-        git_log(repo, time.monotonic() + 5.0)
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            git_log(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "limit"
     assert exc_info.value.truncated is True
 
-    monkeypatch.setattr(
-        tools.subprocess,
-        "Popen",
+    with _use_fake_git_process(
+        monkeypatch,
         lambda *a, **kw: _FakeProcess(b"x" * (GIT_MAX_TOTAL_BYTES + 100), secret.encode("utf-8"), 0),
-    )
-    with pytest.raises(ToolError) as exc_info:
-        git_log(repo, time.monotonic() + 5.0)
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            git_log(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "limit"
     assert exc_info.value.truncated is True
     assert secret not in str(exc_info.value)
