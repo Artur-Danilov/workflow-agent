@@ -18,15 +18,12 @@ jobs:
         include:
           - os: ubuntu-latest
             python-version: "3.11"
-            shell: bash
             venv-python: .venv/bin/python
           - os: windows-latest
             python-version: "3.12"
-            shell: pwsh
             venv-python: .\.venv\Scripts\python.exe
           - os: macos-latest
             python-version: "3.12"
-            shell: bash
             venv-python: .venv/bin/python
 
     steps:
@@ -41,13 +38,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Create virtual environment
-        shell: ${{ matrix.shell }}
         run: python -m venv .venv
 
       - name: Install dev dependencies
-        shell: ${{ matrix.shell }}
         run: ${{ matrix.venv-python }} -m pip install -r requirements-dev.txt
 
       - name: Run pytest
-        shell: ${{ matrix.shell }}
         run: ${{ matrix.venv-python }} -m pytest -q -rs
