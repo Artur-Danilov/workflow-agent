@@ -46,6 +46,8 @@ def test_invalid_tool_path(raw: str) -> None:
     "raw",
     [
         ".", "..", "  ", "./a", "a/./b", "a/../b", "a//b", "a/", "/a",
+        "/a/b/c/d/e/f/g/h/i/report.txt", "../../../../../../../../etc/passwd",
+        "a" * 101 + "/..",
         r"\file", r"a\b", "D:file", "D:/file", r"\\server\share\file",
         "//server/share/file", r"\\?\C:\file", "file.txt:hidden", "dir./a",
         "dir /a", "CON", "sub/nul.txt", "LPT9.log", "cOm\xb2.txt", "aux .txt",
@@ -59,9 +61,11 @@ def test_restricted_tool_path_on_any_platform(raw: str) -> None:
 
 def test_absolute_workspace_path_is_not_a_tool_path(tmp_path: Path) -> None:
     target = tmp_path / "report.txt"
-    assert resolve_safe_path(tmp_path, str(target)) == target.resolve()
-    with pytest.raises(PermissionError):
-        validate_tool_path(str(target))
+    raw_target = str(target)
+    assert resolve_safe_path(tmp_path, raw_target) == target.resolve()
+    expected = PermissionError if len(raw_target.encode("utf-8")) <= 240 else ValueError
+    with pytest.raises(expected):
+        validate_tool_path(raw_target)
 
 
 def test_tool_path_still_requires_workspace_check(tmp_path: Path) -> None:

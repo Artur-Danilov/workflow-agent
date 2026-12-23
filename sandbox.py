@@ -57,14 +57,15 @@ def validate_tool_path(raw: str) -> str:
         raise ValueError("Tool path must be 1 to 240 UTF-8 bytes")
 
     parts = raw.split("/")
-    if len(parts) > 8:
-        raise ValueError("Tool path exceeds 8 components")
     for part in parts:
         if part in {"", ".", ".."} or any(char in '<>"\\|?*' for char in part):
             raise PermissionError("Restricted tool path")
+        _check_windows_name(part)
+    if len(parts) > 8:
+        raise ValueError("Tool path exceeds 8 components")
+    for part in parts:
         if len(part.encode("utf-8")) > 100:
             raise ValueError("Tool path component exceeds 100 UTF-8 bytes")
-        _check_windows_name(part)
     return raw
 
 
