@@ -14,6 +14,7 @@ else:
 
 SCHEMA_VERSION = 1
 BUSY_TIMEOUT_MS = 1000
+_MAX_SQLITE_INT = (1 << 63) - 1
 
 ALLOWED_MODES = frozenset({
     "cli_mock",
@@ -32,6 +33,8 @@ ALLOWED_OPS = frozenset({
     "create_file",
     "api_status",
 })
+ALLOWED_IPC_KINDS = frozenset({"llm", "api_status"})
+ALLOWED_LOCAL_KINDS = frozenset({"git_status", "git_log", "list_files", "read_text", "create_file"})
 ALLOWED_CALL_KINDS = frozenset({"llm", *ALLOWED_OPS})
 ALLOWED_TERMINAL_RUN_STATUSES = frozenset({"ok", "blocked", "error", "cancelled"})
 ALLOWED_CALL_TERMINAL_STATUSES = frozenset({"ok", "blocked", "error", "cancelled"})
@@ -63,11 +66,25 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _POLICY_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
-_REQUIRED_TABLES = frozenset({"runs", "steps", "calls", "llm_usage", "blocks"})
+
+_EXPECTED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "runs": (
+        "run_id", "started_utc", "ended_utc", "duration_ms", "wait_ms",
+        "mode", "model", "variant", "case_id", "repeat_no", "status", "reason",
+    ),
+    "steps": ("run_id", "seq", "op", "started_utc", "duration_ms", "status", "reason"),
+    "calls": (
+        "call_id", "run_id", "seq", "kind", "attempt", "started_utc",
+        "duration_ms", "status", "reason", "http_class", "bytes_out",
+        "truncated", "exit_code",
+    ),
+    "llm_usage": ("call_id", "actual_model", "input_tokens", "output_tokens", "provider_ms"),
+    "blocks": ("block_id", "run_id", "seq", "phase", "policy_code", "at_utc"),
+}
 
 _SCHEMA_SQL = """
 CREATE TABLE runs (
-    run_id TEXT PRIMARY KEY,
+    run_id TEXT PRIMARY KEY NOT NULL,
     started_utc TEXT NOT NULL,
     ended_utc TEXT,
     duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
@@ -132,7 +149,8 @@ CREATE TABLE calls (
     FOREIGN KEY (run_id, seq) REFERENCES steps(run_id, seq),
     UNIQUE (run_id, seq, attempt),
     CHECK ((kind = 'llm' AND seq IS NULL) OR (kind != 'llm' AND seq IS NOT NULL)),
-    CHECK (exit_code IS NULL OR kind IN ('git_status', 'git_log'))
+    CHECK (exit_code IS NULL OR kind IN ('git_status', 'git_log')),
+    CHECK (kind != 'list_files' OR bytes_out IS NULL)
 );
 
 CREATE UNIQUE INDEX idx_calls_llm_attempt
@@ -183,8 +201,8 @@ def _require_non_neg_int(value: Any, name: str, *, allow_none: bool = False) -> 
         if allow_none:
             return None
         raise ValueError(f"{name} must be an integer")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{name} must be a non-negative integer")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > _MAX_SQLITE_INT:
+        raise ValueError(f"{name} must be a non-negative 64-bit integer")
     return value
 
 
@@ -193,8 +211,8 @@ def _require_pos_int(value: Any, name: str, *, allow_none: bool = False) -> int 
         if allow_none:
             return None
         raise ValueError(f"{name} must be a positive integer")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{name} must be a positive integer")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > _MAX_SQLITE_INT:
+        raise ValueError(f"{name} must be a positive 64-bit integer")
     return value
 
 
@@ -206,7 +224,11 @@ def _require_bool(value: Any, name: str) -> bool:
 
 def _require_utc(value: Any, name: str) -> str:
     if not isinstance(value, str) or not _UTC_ISO_RE.fullmatch(value):
-        raise ValueError(f"{name} must be a UTC ISO-8601 timestamp")
+        raise ValueError(f"{name} must be a valid UTC ISO-8601 timestamp")
+    try:
+        datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError as error:
+        raise ValueError(f"{name} must be a valid UTC calendar timestamp") from error
     return value
 
 
@@ -249,6 +271,7 @@ def _acquire_lock_fd(lock_path: Path) -> int:
     except OSError as error:
         raise SessionLockError("Cannot open state lock file") from error
 
+    acquired = False
     try:
         if os.fstat(fd).st_size == 0:
             os.write(fd, b"\x00")
@@ -257,12 +280,12 @@ def _acquire_lock_fd(lock_path: Path) -> int:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquired = True
     except OSError as error:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
         raise SessionLockError("State directory is already locked by another writer") from error
+    finally:
+        if not acquired:
+            os.close(fd)
     return fd
 
 
@@ -273,13 +296,8 @@ def _release_lock_fd(fd: int) -> None:
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
             fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
 
 
 def configure_connection(db: sqlite3.Connection) -> None:
@@ -293,42 +311,86 @@ def _transaction(db: sqlite3.Connection) -> Iterator[None]:
     if db.in_transaction:
         raise sqlite3.OperationalError("Nested transaction is not supported")
     db.execute("BEGIN IMMEDIATE")
+    committed = False
     try:
         yield
         db.execute("COMMIT")
-    except (sqlite3.Error, ValueError, TypeError, MetricsError):
-        if db.in_transaction:
-            try:
-                db.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-        raise
+        committed = True
+    finally:
+        if not committed and db.in_transaction:
+            db.execute("ROLLBACK")
 
 
-def _init_or_verify_schema(db: sqlite3.Connection) -> None:
+def _verify_v1_structure(db: sqlite3.Connection) -> None:
+    for table_name, expected_cols in _EXPECTED_COLUMNS.items():
+        cols = tuple(row[1] for row in db.execute(f"PRAGMA table_info({table_name})").fetchall())
+        if cols != expected_cols:
+            raise SchemaVersionError(f"Database table '{table_name}' does not match schema v1")
+
+    # Verify required indexes, columns, uniqueness, and partial flag.
+    calls_indexes = {
+        row[1]: (row[2], row[4])
+        for row in db.execute("PRAGMA index_list(calls)").fetchall()
+    }
+    if "idx_calls_llm_attempt" not in calls_indexes or "idx_calls_run_seq" not in calls_indexes:
+        raise SchemaVersionError("Database table 'calls' is missing required indexes")
+    is_unique, is_partial = calls_indexes["idx_calls_llm_attempt"]
+    llm_idx_cols = tuple(row[2] for row in db.execute("PRAGMA index_info(idx_calls_llm_attempt)").fetchall())
+    run_seq_cols = tuple(row[2] for row in db.execute("PRAGMA index_info(idx_calls_run_seq)").fetchall())
+    if is_unique != 1 or is_partial != 1 or llm_idx_cols != ("run_id", "attempt"):
+        raise SchemaVersionError("Index 'idx_calls_llm_attempt' does not match schema v1")
+    if run_seq_cols != ("run_id", "seq"):
+        raise SchemaVersionError("Index 'idx_calls_run_seq' does not match schema v1")
+
+    blocks_indexes = {row[1] for row in db.execute("PRAGMA index_list(blocks)").fetchall()}
+    if "idx_blocks_run_seq" not in blocks_indexes:
+        raise SchemaVersionError("Database table 'blocks' is missing required indexes")
+    blocks_idx_cols = tuple(row[2] for row in db.execute("PRAGMA index_info(idx_blocks_run_seq)").fetchall())
+    if blocks_idx_cols != ("run_id", "seq"):
+        raise SchemaVersionError("Index 'idx_blocks_run_seq' does not match schema v1")
+
+    # Verify composite foreign key (run_id, seq) -> steps(run_id, seq) by shared fk_id.
+    fk_groups: dict[int, tuple[str, set[tuple[str, str]]]] = {}
+    for row in db.execute("PRAGMA foreign_key_list(calls)").fetchall():
+        fk_id, target_table, from_col, to_col = row[0], row[2], row[3], row[4]
+        entry = fk_groups.setdefault(fk_id, (target_table, set()))
+        entry[1].add((from_col, to_col))
+    has_composite_steps_fk = any(
+        table == "steps" and pairs == {("run_id", "run_id"), ("seq", "seq")}
+        for table, pairs in fk_groups.values()
+    )
+    if not has_composite_steps_fk:
+        raise SchemaVersionError("Database table 'calls' is missing composite foreign key to 'steps'")
+
+
+def _check_or_init_schema(db: sqlite3.Connection) -> bool:
+    """Validate database schema without mutating foreign files. Returns True if newly initialized."""
     version_row = db.execute("PRAGMA user_version").fetchone()
     version = int(version_row[0]) if version_row is not None else -1
-    all_objects = db.execute(
-        "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
-    ).fetchall()
-    existing_tables = {name for obj_type, name in all_objects if obj_type == "table"}
+    all_objects = [
+        (obj_type, name)
+        for obj_type, name in db.execute("SELECT type, name FROM sqlite_master").fetchall()
+        if not name.startswith("sqlite_")
+    ]
 
     if version == 0:
         if all_objects:
             raise SchemaVersionError("Refusing to initialize non-empty database with user_version=0")
+        configure_connection(db)
         with _transaction(db):
             for statement in _SCHEMA_SQL.strip().split(";"):
                 stmt = statement.strip()
                 if stmt:
                     db.execute(stmt)
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        return
+        return True
 
     if version != SCHEMA_VERSION:
         raise SchemaVersionError(f"Unsupported metrics schema version: {version}")
 
-    if not _REQUIRED_TABLES.issubset(existing_tables):
-        raise SchemaVersionError("Database with user_version=1 is missing required tables")
+    _verify_v1_structure(db)
+    configure_connection(db)
+    return False
 
 
 class MetricsSession:
@@ -345,19 +407,16 @@ class MetricsSession:
             return
         self._closed = True
         try:
-            if self.db.in_transaction:
-                try:
-                    self.db.rollback()
-                except sqlite3.Error:
-                    pass
-        finally:
             try:
-                self.db.close()
+                if self.db.in_transaction:
+                    self.db.rollback()
             finally:
-                if self._lock_fd is not None:
-                    fd = self._lock_fd
-                    self._lock_fd = None
-                    _release_lock_fd(fd)
+                self.db.close()
+        finally:
+            if self._lock_fd is not None:
+                fd = self._lock_fd
+                self._lock_fd = None
+                _release_lock_fd(fd)
 
     def __enter__(self) -> "MetricsSession":
         return self
@@ -376,30 +435,29 @@ def open_metrics(db_path: Path | str) -> MetricsSession:
     lock_path = path.parent / f"{path.name}.lock"
     lock_fd = _acquire_lock_fd(lock_path)
     db: sqlite3.Connection | None = None
+    succeeded = False
     try:
+        existed_before = path.exists()
         db = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
-        if os.name != "nt":
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
-        configure_connection(db)
-        _init_or_verify_schema(db)
+        db.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        initialized = _check_or_init_schema(db)
+        if initialized and not existed_before and os.name != "nt":
+            os.chmod(path, 0o600)
         recover_stale_runs(db)
-    except (sqlite3.Error, OSError, MetricsError, ValueError):
-        if db is not None:
+        succeeded = True
+    finally:
+        if not succeeded:
             try:
-                if db.in_transaction:
-                    db.rollback()
-            except sqlite3.Error:
-                pass
-            try:
-                db.close()
-            except sqlite3.Error:
-                pass
-        _release_lock_fd(lock_fd)
-        raise
+                if db is not None:
+                    try:
+                        if db.in_transaction:
+                            db.rollback()
+                    finally:
+                        db.close()
+            finally:
+                _release_lock_fd(lock_fd)
 
+    assert db is not None
     return MetricsSession(path, db, lock_fd)
 
 
@@ -465,6 +523,11 @@ def record_plan(db: sqlite3.Connection, run_id: str, ops: tuple[str, ...]) -> No
             raise ValueError("Unsupported operation in plan")
 
     with _transaction(db):
+        run_row = db.execute("SELECT status FROM runs WHERE run_id = ?", (valid_run_id,)).fetchone()
+        if run_row is None:
+            raise sqlite3.IntegrityError("run_id does not exist")
+        if run_row[0] != "running":
+            raise ValueError("Cannot record plan for a non-running run")
         for seq, op in enumerate(ops, start=1):
             db.execute(
                 "INSERT INTO steps (run_id, seq, op, started_utc, duration_ms, status, reason) "
@@ -490,17 +553,36 @@ def begin_call(
     if kind != "llm" and valid_seq is None:
         raise ValueError("Step call must have positive seq")
     valid_attempt = _require_non_neg_int(attempt, "attempt")
+    if kind in ALLOWED_IPC_KINDS and valid_attempt != 0:
+        raise ValueError("IPC placeholder call must start with attempt=0")
+    if kind in ALLOWED_LOCAL_KINDS and valid_attempt != 1:
+        raise ValueError("Local tool call must start with attempt=1")
     valid_started = utc_now() if started_utc is None else _require_utc(started_utc, "started_utc")
 
     with _transaction(db):
+        run_row = db.execute("SELECT status FROM runs WHERE run_id = ?", (valid_run_id,)).fetchone()
+        if run_row is None:
+            raise sqlite3.IntegrityError("run_id does not exist")
+        if run_row[0] != "running":
+            raise ValueError("Cannot begin call for a non-running run")
+
         if valid_seq is not None:
-            updated = db.execute(
+            step_row = db.execute(
+                "SELECT op, status FROM steps WHERE run_id = ? AND seq = ?",
+                (valid_run_id, valid_seq),
+            ).fetchone()
+            if step_row is None:
+                raise sqlite3.IntegrityError("Step does not exist for call")
+            step_op, step_status = step_row
+            if step_op != kind:
+                raise ValueError("Call kind does not match planned step operation")
+            if step_status != "pending":
+                raise ValueError("Cannot begin call for a non-pending step")
+            db.execute(
                 "UPDATE steps SET status = 'running', started_utc = COALESCE(started_utc, ?) "
                 "WHERE run_id = ? AND seq = ?",
                 (valid_started, valid_run_id, valid_seq),
             )
-            if updated.rowcount != 1:
-                raise sqlite3.IntegrityError("Step does not exist for call")
         cursor = db.execute(
             "INSERT INTO calls "
             "(run_id, seq, kind, attempt, started_utc, duration_ms, status, reason, "
@@ -514,11 +596,13 @@ def begin_call(
         return int(call_id)
 
 
-def _validate_usage(
+def _insert_usage(
+    db: sqlite3.Connection,
+    call_id: int,
     usage: dict[str, Any],
     *,
     allowed_models: set[str] | frozenset[str] | None = None,
-) -> tuple[str, int | None, int | None, int | None]:
+) -> None:
     if not isinstance(usage, dict):
         raise ValueError("usage must be a dict")
     actual_model = _require_model(
@@ -529,7 +613,11 @@ def _validate_usage(
     input_tokens = _require_non_neg_int(usage.get("input_tokens"), "input_tokens", allow_none=True)
     output_tokens = _require_non_neg_int(usage.get("output_tokens"), "output_tokens", allow_none=True)
     provider_ms = _require_non_neg_int(usage.get("provider_ms"), "provider_ms", allow_none=True)
-    return actual_model, input_tokens, output_tokens, provider_ms
+    db.execute(
+        "INSERT INTO llm_usage (call_id, actual_model, input_tokens, output_tokens, provider_ms) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (call_id, actual_model, input_tokens, output_tokens, provider_ms),
+    )
 
 
 def _validate_outcome(
@@ -547,11 +635,13 @@ def _validate_outcome(
     if http_class is not None and (not isinstance(http_class, str) or http_class not in ALLOWED_HTTP_CLASSES):
         raise ValueError("Invalid http_class")
     bytes_out = _require_non_neg_int(outcome.get("bytes_out"), "bytes_out", allow_none=True)
+    if kind == "list_files" and bytes_out is not None:
+        raise ValueError("bytes_out must be None for list_files")
     truncated = 1 if _require_bool(outcome.get("truncated", False), "truncated") else 0
     exit_code = outcome.get("exit_code")
     if exit_code is not None:
-        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-            raise ValueError("exit_code must be an integer or None")
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int) or abs(exit_code) > _MAX_SQLITE_INT:
+            raise ValueError("exit_code must be a 64-bit integer or None")
         if kind not in {"git_status", "git_log"}:
             raise ValueError("exit_code is only allowed for Git calls")
     is_final = _require_bool(outcome.get("is_final", True), "is_final")
@@ -568,16 +658,19 @@ def finish_call(
     allowed_models: set[str] | frozenset[str] | None = None,
 ) -> None:
     valid_call_id = _require_pos_int(call_id, "call_id")
+    assert valid_call_id is not None
     valid_step_ms = _require_non_neg_int(step_duration_ms, "step_duration_ms", allow_none=True)
 
     with _transaction(db):
         row = db.execute(
-            "SELECT run_id, seq, kind FROM calls WHERE call_id = ?",
+            "SELECT run_id, seq, kind, attempt, status FROM calls WHERE call_id = ?",
             (valid_call_id,),
         ).fetchone()
         if row is None:
             raise ValueError("call_id does not exist")
-        run_id, seq, kind = row
+        run_id, seq, kind, call_attempt, call_status = row
+        if call_status != "running":
+            raise ValueError("Cannot finish a call that is not running")
 
         (
             status,
@@ -590,6 +683,8 @@ def finish_call(
             is_final,
         ) = _validate_outcome(outcome, kind)
 
+        if call_attempt == 0 and (status == "ok" or reason is None or usage is not None):
+            raise ValueError("Attempt 0 call cannot finish as ok, without reason, or with usage")
         if usage is not None and kind != "llm":
             raise ValueError("usage is only allowed for kind='llm'")
 
@@ -600,14 +695,7 @@ def finish_call(
         )
 
         if usage is not None:
-            actual_model, input_tokens, output_tokens, provider_ms = _validate_usage(
-                usage, allowed_models=allowed_models
-            )
-            db.execute(
-                "INSERT INTO llm_usage (call_id, actual_model, input_tokens, output_tokens, provider_ms) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (valid_call_id, actual_model, input_tokens, output_tokens, provider_ms),
-            )
+            _insert_usage(db, valid_call_id, usage, allowed_models=allowed_models)
 
         if is_final and seq is not None:
             step_ms = valid_step_ms if valid_step_ms is not None else duration_ms
@@ -630,12 +718,21 @@ def record_ipc_attempts(
     allowed_models: set[str] | frozenset[str] | None = None,
 ) -> None:
     valid_call_id = _require_pos_int(call_id, "call_id")
+    assert valid_call_id is not None
     if not isinstance(attempts, list):
         raise ValueError("attempts must be a list")
     valid_step_ms = _require_non_neg_int(step_duration_ms, "step_duration_ms", allow_none=True)
     if not isinstance(final_status, str) or final_status not in ALLOWED_CALL_TERMINAL_STATUSES:
         raise ValueError("Invalid final_status")
     valid_final_reason = _require_reason(final_reason, "final_reason")
+
+    if not attempts:
+        if final_status == "ok":
+            raise ValueError("Empty IPC attempts cannot finish with final_status='ok'")
+        if valid_final_reason is None:
+            raise ValueError("Empty IPC attempts require a non-null final_reason")
+        if usage is not None:
+            raise ValueError("Empty IPC attempts cannot record llm_usage")
 
     validated_attempts: list[tuple[int, str, int | None, str, str | None, str | None, int | None, int]] = []
     expected_num = 1
@@ -661,16 +758,16 @@ def record_ipc_attempts(
 
     with _transaction(db):
         row = db.execute(
-            "SELECT run_id, seq, kind, attempt FROM calls WHERE call_id = ?",
+            "SELECT run_id, seq, kind, attempt, status FROM calls WHERE call_id = ?",
             (valid_call_id,),
         ).fetchone()
         if row is None:
             raise ValueError("call_id does not exist")
-        run_id, seq, kind, placeholder_attempt = row
-        if kind not in {"llm", "api_status"}:
+        run_id, seq, kind, placeholder_attempt, call_status = row
+        if kind not in ALLOWED_IPC_KINDS:
             raise ValueError("record_ipc_attempts is only valid for IPC calls (llm, api_status)")
-        if placeholder_attempt != 0:
-            raise ValueError("IPC placeholder call must have attempt=0")
+        if placeholder_attempt != 0 or call_status != "running":
+            raise ValueError("IPC placeholder call must be running with attempt=0")
         if kind == "llm" and len(validated_attempts) > 1:
             raise ValueError("LLM calls allow at most 1 attempt")
         if kind == "api_status" and len(validated_attempts) > 2:
@@ -702,14 +799,7 @@ def record_ipc_attempts(
                 )
 
         if usage is not None:
-            actual_model, input_tokens, output_tokens, provider_ms = _validate_usage(
-                usage, allowed_models=allowed_models
-            )
-            db.execute(
-                "INSERT INTO llm_usage (call_id, actual_model, input_tokens, output_tokens, provider_ms) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (valid_call_id, actual_model, input_tokens, output_tokens, provider_ms),
-            )
+            _insert_usage(db, valid_call_id, usage, allowed_models=allowed_models)
 
         if seq is not None:
             db.execute(
@@ -769,18 +859,48 @@ def finish_run(
     ended_utc = utc_now()
     step_skip_reason = "preview" if valid_reason == "preview" else None
     with _transaction(db):
+        run_row = db.execute("SELECT status FROM runs WHERE run_id = ?", (valid_run_id,)).fetchone()
+        if run_row is None:
+            raise ValueError("run_id does not exist")
+        if run_row[0] != "running":
+            raise ValueError("Cannot finish a run that is already in a terminal state")
+
+        active_calls = db.execute(
+            "SELECT COUNT(*) FROM calls WHERE run_id = ? AND status = 'running'",
+            (valid_run_id,),
+        ).fetchone()[0]
+        active_steps = db.execute(
+            "SELECT COUNT(*) FROM steps WHERE run_id = ? AND status = 'running'",
+            (valid_run_id,),
+        ).fetchone()[0]
+        if active_calls > 0 or active_steps > 0:
+            raise ValueError("Cannot finish run while calls or steps are still running")
+
+        if status == "ok":
+            failed_steps = db.execute(
+                "SELECT COUNT(*) FROM steps WHERE run_id = ? AND status IN ('error', 'blocked', 'cancelled')",
+                (valid_run_id,),
+            ).fetchone()[0]
+            if failed_steps > 0:
+                raise ValueError("Cannot finish run as ok when steps failed or were blocked")
+            if valid_reason != "preview":
+                pending_steps = db.execute(
+                    "SELECT COUNT(*) FROM steps WHERE run_id = ? AND status = 'pending'",
+                    (valid_run_id,),
+                ).fetchone()[0]
+                if pending_steps > 0:
+                    raise ValueError("Cannot finish non-preview run as ok while steps are still pending")
+
         db.execute(
             "UPDATE steps SET status = 'skipped', reason = ? "
             "WHERE run_id = ? AND status = 'pending'",
             (step_skip_reason, valid_run_id),
         )
-        cursor = db.execute(
+        db.execute(
             "UPDATE runs SET ended_utc = ?, duration_ms = ?, wait_ms = ?, status = ?, reason = ? "
             "WHERE run_id = ?",
             (ended_utc, valid_duration, valid_wait, status, valid_reason, valid_run_id),
         )
-        if cursor.rowcount != 1:
-            raise ValueError("run_id does not exist")
 
 
 def abort_run(
@@ -804,6 +924,12 @@ def abort_run(
 
     ended_utc = utc_now()
     with _transaction(db):
+        run_row = db.execute("SELECT status FROM runs WHERE run_id = ?", (valid_run_id,)).fetchone()
+        if run_row is None:
+            raise ValueError("run_id does not exist")
+        if run_row[0] != "running":
+            raise ValueError("Cannot abort a run that is already in a terminal state")
+
         db.execute(
             "UPDATE calls SET status = ?, reason = ? WHERE run_id = ? AND status = 'running'",
             (status, valid_reason, valid_run_id),
@@ -816,10 +942,8 @@ def abort_run(
             "UPDATE steps SET status = 'skipped', reason = NULL WHERE run_id = ? AND status = 'pending'",
             (valid_run_id,),
         )
-        cursor = db.execute(
+        db.execute(
             "UPDATE runs SET ended_utc = ?, duration_ms = ?, wait_ms = ?, status = ?, reason = ? "
             "WHERE run_id = ?",
             (ended_utc, valid_duration, valid_wait, status, valid_reason, valid_run_id),
         )
-        if cursor.rowcount != 1:
-            raise ValueError("run_id does not exist")
