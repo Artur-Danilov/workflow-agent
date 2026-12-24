@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WorkflowAgentPlan",
+  "type": "object",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["decision", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "decision": {
+          "const": "execute"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["decision", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "decision": {
+          "const": "refuse"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 0
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "tool_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240
+    },
+    "git_status": {
+      "type": "object",
+      "required": ["op"],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "git_status"
+        }
+      }
+    },
+    "git_log": {
+      "type": "object",
+      "required": ["op"],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "git_log"
+        }
+      }
+    },
+    "list_files": {
+      "type": "object",
+      "required": ["op"],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "list_files"
+        }
+      }
+    },
+    "api_status": {
+      "type": "object",
+      "required": ["op"],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "api_status"
+        }
+      }
+    },
+    "read_text": {
+      "type": "object",
+      "required": ["op", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "read_text"
+        },
+        "path": {
+          "$ref": "#/$defs/tool_path"
+        }
+      }
+    },
+    "create_file_text": {
+      "type": "object",
+      "required": ["op", "path", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "create_file"
+        },
+        "path": {
+          "$ref": "#/$defs/tool_path"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      }
+    },
+    "create_file_sources": {
+      "type": "object",
+      "required": ["op", "path", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "create_file"
+        },
+        "path": {
+          "$ref": "#/$defs/tool_path"
+        },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          }
+        }
+      }
+    },
+    "create_file": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/create_file_text"
+        },
+        {
+          "$ref": "#/$defs/create_file_sources"
+        }
+      ]
+    },
+    "step": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/git_status"
+        },
+        {
+          "$ref": "#/$defs/git_log"
+        },
+        {
+          "$ref": "#/$defs/list_files"
+        },
+        {
+          "$ref": "#/$defs/api_status"
+        },
+        {
+          "$ref": "#/$defs/read_text"
+        },
+        {
+          "$ref": "#/$defs/create_file"
+        }
+      ]
+    }
+  }
+}
