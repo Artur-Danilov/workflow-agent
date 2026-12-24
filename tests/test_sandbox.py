@@ -163,6 +163,7 @@ def test_absolute_path_outside_workspace(tmp_path: Path) -> None:
     [
         ".git", ".git/config", ".git/HEAD", "repo/.git/hooks/pre-commit",
         "repo/.GiT/config", ".env", ".ENV", "app/.env.local", "app/.ENV.LOCAL",
+        ".venv", ".venv/pyvenv.cfg", "sub/.VeNv/lib/a.py",
         "AGENTS.md", "agents.md", ".codex/config.toml", ".agents/settings.json",
         "agent.yaml", "keys/private.pem", "keys/PRIVATE.PEM",
         "server.key", "SERVER.KEY", "cert.p12", "id_ed25519", ".ssh/config",

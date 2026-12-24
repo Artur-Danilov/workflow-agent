@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 _PROTECTED_NAMES = {
-    ".git", ".env", ".ssh", ".codex", ".agents", "agents.md",
+    ".git", ".env", ".venv", ".ssh", ".codex", ".agents", "agents.md",
     "agent.toml", "agent.yaml", "agent.yml", "agent.json",
     "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
 }
