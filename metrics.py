@@ -432,7 +432,7 @@ def open_metrics(db_path: Path | str) -> MetricsSession:
     if not path.parent.exists() or not path.parent.is_dir():
         raise OSError("State directory does not exist")
 
-    lock_path = path.parent / f"{path.name}.lock"
+    lock_path = path.parent / ".metrics.lock"
     lock_fd = _acquire_lock_fd(lock_path)
     db: sqlite3.Connection | None = None
     succeeded = False
@@ -565,6 +565,11 @@ def begin_call(
             raise sqlite3.IntegrityError("run_id does not exist")
         if run_row[0] != "running":
             raise ValueError("Cannot begin call for a non-running run")
+
+        if kind == "llm" and db.execute(
+            "SELECT 1 FROM calls WHERE run_id = ? AND kind = 'llm'", (valid_run_id,)
+        ).fetchone():
+            raise ValueError("Planning call already exists for this run")
 
         if valid_seq is not None:
             step_row = db.execute(
@@ -825,16 +830,36 @@ def record_block(
 
     at_utc = utc_now()
     with _transaction(db):
+        run_row = db.execute("SELECT status FROM runs WHERE run_id = ?", (valid_run_id,)).fetchone()
+        if run_row is None or run_row[0] != "running":
+            raise ValueError("Cannot record a block for an inactive run")
+        if valid_seq is not None:
+            step = db.execute(
+                "SELECT status FROM steps WHERE run_id = ? AND seq = ?",
+                (valid_run_id, valid_seq),
+            ).fetchone()
+            if db.execute(
+                "SELECT 1 FROM calls WHERE run_id = ? AND seq = ? AND status = 'running'",
+                (valid_run_id, valid_seq),
+            ).fetchone():
+                raise ValueError("Cannot block a step with an active call")
+            # A rejected plan can refer to a step before the plan is recorded.
+            if step is None:
+                if phase != "plan":
+                    raise ValueError("Step does not exist for block")
+            elif step[0] == "pending":
+                db.execute(
+                    "UPDATE steps SET status = 'blocked', reason = 'policy' "
+                    "WHERE run_id = ? AND seq = ? AND status = 'pending'",
+                    (valid_run_id, valid_seq),
+                )
+            elif step[0] != "blocked":
+                raise ValueError("Cannot block a running or finished step")
+
         cursor = db.execute(
             "INSERT INTO blocks (run_id, seq, phase, policy_code, at_utc) VALUES (?, ?, ?, ?, ?)",
             (valid_run_id, valid_seq, phase, policy_code, at_utc),
         )
-        if valid_seq is not None:
-            db.execute(
-                "UPDATE steps SET status = 'blocked', reason = 'policy' "
-                "WHERE run_id = ? AND seq = ?",
-                (valid_run_id, valid_seq),
-            )
         block_id = cursor.lastrowid
         if block_id is None:
             raise sqlite3.OperationalError("Failed to obtain block_id")
@@ -859,7 +884,7 @@ def finish_run(
     ended_utc = utc_now()
     step_skip_reason = "preview" if valid_reason == "preview" else None
     with _transaction(db):
-        run_row = db.execute("SELECT status FROM runs WHERE run_id = ?", (valid_run_id,)).fetchone()
+        run_row = db.execute("SELECT status, mode FROM runs WHERE run_id = ?", (valid_run_id,)).fetchone()
         if run_row is None:
             raise ValueError("run_id does not exist")
         if run_row[0] != "running":
@@ -877,6 +902,10 @@ def finish_run(
             raise ValueError("Cannot finish run while calls or steps are still running")
 
         if status == "ok":
+            if valid_reason == "preview" and run_row[1] not in {
+                "preview_mock", "preview_live", "experiment_mock", "experiment_live",
+            }:
+                raise ValueError("Preview completion is not allowed in this mode")
             failed_steps = db.execute(
                 "SELECT COUNT(*) FROM steps WHERE run_id = ? AND status IN ('error', 'blocked', 'cancelled')",
                 (valid_run_id,),

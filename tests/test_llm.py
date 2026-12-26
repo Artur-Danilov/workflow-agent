@@ -127,6 +127,7 @@ def test_model_mismatch_preserves_actual_model_in_usage() -> None:
         request_plan("Задача", "Инструкция", "gpt-test-1", transport, time.monotonic() + 10.0)
     err = exc_info.value
     assert err.reason == "schema"
+    assert err.kind == "model_mismatch"
     assert err.blocked is False
     assert err.attempts == [attempt]
     assert err.usage == {
@@ -206,6 +207,16 @@ def test_invalid_usage_counters_rejected(bad_usage: Any) -> None:
     assert err.usage is None
 
 
+def test_content_filter_takes_priority_over_refusal() -> None:
+    body = _valid_envelope(None, finish_reason="content_filter", extra_message={"refusal": "private"})
+    with pytest.raises(LLMError) as exc:
+        request_plan("task", "system", "gpt-test-1", lambda *_: (body, [_ok_attempt()]), time.monotonic() + 5)
+    err = exc.value
+    assert (err.reason, err.kind, err.blocked, err.auth_error) == ("policy", "content_filter", True, False)
+    assert err.usage["input_tokens"] == 120
+    assert "private" not in str(err)
+
+
 def test_refusal_content_filter_and_tool_calls_checked_before_content() -> None:
     attempt = _ok_attempt()
     secret_refusal_text = "SENSITIVE_REFUSAL_DETAIL_DO_NOT_ECHO"
@@ -218,6 +229,7 @@ def test_refusal_content_filter_and_tool_calls_checked_before_content() -> None:
         request_plan("Задача", "Инструкция", "gpt-test-1", transport_refusal, time.monotonic() + 10.0)
     err = exc_info.value
     assert err.reason == "refused"
+    assert err.kind == "refusal"
     assert err.blocked is True
     assert err.attempts == [attempt]
     assert err.usage is not None and err.usage["input_tokens"] == 120
@@ -232,6 +244,7 @@ def test_refusal_content_filter_and_tool_calls_checked_before_content() -> None:
     err = exc_info.value
     assert err.reason == "policy"
     assert err.blocked is True
+    assert err.kind == "content_filter"
     assert "filter" in str(err).lower()
     assert err.attempts == [attempt]
     assert err.usage is not None
@@ -496,6 +509,7 @@ def test_request_payload_exact_fields_single_call_and_history_rules() -> None:
         "-----BEGIN PRIVATE KEY-----\nabc",
         "Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234",
         "LLM_API_KEY=super_secret_value_12345",
+        "GATEWAY_IPC_TOKEN=local_token_12345",
         '{"API_KEY":"super_secret_value_12345"}',
         '{"PASSWORD":"abc,defghijk"}',
     ],

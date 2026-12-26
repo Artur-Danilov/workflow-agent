@@ -1831,6 +1831,7 @@ def test_completion_projection_and_model_audit(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(llm.LLMError) as err:
         llm.request_plan("task", "system", "requested", client.complete, time.monotonic() + 5)
     assert err.value.reason == "schema"
+    assert err.value.kind == "model_mismatch"
     assert err.value.usage["actual_model"] == "other-model"
     assert err.value.usage["input_tokens"] == 4
 
@@ -1840,17 +1841,61 @@ def test_completion_projection_and_model_audit(monkeypatch: pytest.MonkeyPatch) 
     assert key not in json.dumps(rejected)
 
 
-@pytest.mark.parametrize("reason", ["schema", "limit"])
-def test_completion_serialization_failure_preserves_attempt(reason: str) -> None:
-    if reason == "schema":
+@pytest.mark.parametrize("field", ["model", "system", "task"])
+@pytest.mark.parametrize("secret_name", ["ipc_token", "api_key"])
+def test_active_secret_blocked_before_http(field: str, secret_name: str) -> None:
+    cfg = _live_config()
+    executor = Mock(side_effect=AssertionError("Unexpected HTTP request"))
+    service = gateway.GatewayService(cfg, http_executor=executor)
+    secret = getattr(cfg, secret_name)
+    payload = _make_llm_request(**{field: f"prefix-{secret}-suffix"})
+    reply = _request(service, "complete", payload=payload)
+    assert reply["error_code"] == "policy" and reply["blocked"] is True
+    assert reply["attempts"] == [] and secret not in json.dumps(reply)
+    executor.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_completion_auth_error_reaches_planner(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    cfg = _live_config()
+    response = gateway.HTTPResult(code, _make_headers([]), b'{"model":"abc","usage":{"prompt_tokens":8}}')
+    service = gateway.GatewayService(
+        cfg, http_executor=lambda **kw: (response, _make_attempt(http_class="4xx"), None, False, False)
+    )
+    monkeypatch.setattr(socket, "socket", lambda *args: _MemoryRawSocket(
+        on_frame=lambda frame: _dispatch_frame_to_service(service, frame)
+    ))
+    client = gateway.GatewayClient("127.0.0.1:18081", ipc_token=cfg.ipc_token, expected_mode="live")
+    deadline = time.monotonic() + 5
+    with pytest.raises(gateway.GatewayError) as direct:
+        client.complete_checked(_make_llm_request(model="abc"), deadline)
+    assert direct.value.auth_error is True and direct.value.reason == "upstream"
+    with pytest.raises(llm.LLMError) as wrapped:
+        llm.request_plan("task", "system", "abc", client.complete, deadline)
+    err = wrapped.value
+    assert (err.reason, err.kind, err.auth_error) == ("upstream", "auth_error", True)
+    assert err.usage["input_tokens"] == 8 and err.attempts[0]["http_class"] == "4xx"
+    assert err.__cause__ is None
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("projection", "schema"), ("encoding", "schema"), ("size", "limit"),
+])
+def test_completion_serialization_failure_preserves_attempt(failure: str, reason: str) -> None:
+    if failure == "projection":
+        body = b'{"choices":[{"message":{"tool_calls":[{}]}}]}'
+    elif failure == "encoding":
         body = b'{"choices":[{"message":{"content":"\\ud800"}}]}'
     else:
         # Compact exponent notation expands to 1000000000.0 in the outgoing JSON.
         body = b'{"choices":[' + b",".join([b'{"index":1e9}'] * 9000) + b"]}"
         assert len(body) <= gateway.MAX_LLM_BODY_BYTES
         assert len(gateway._encode_ipc_payload(json.loads(body))) > gateway.MAX_IPC_RESPONSE_BYTES
-    reply = _request(_completion_service(body), "complete")
+    body = b'{"model":"abc","usage":{"prompt_tokens":17,"completion_tokens":3},' + body[1:]
+    assert len(body) <= gateway.MAX_LLM_BODY_BYTES
+    reply = _request(_completion_service(body), "complete", payload=_make_llm_request(model="abc"))
     assert reply["error_code"] == reason and reply["data"] is None
+    assert reply["usage"] == {"actual_model": "abc", "input_tokens": 17, "output_tokens": 3, "provider_ms": None}
     attempt, = reply["attempts"]
     assert attempt["status"] == "error" and attempt["reason"] == reason
     assert attempt["bytes_out"] == len(body)
@@ -1864,7 +1909,8 @@ def test_strict_json_at_all_boundaries(bad: bytes) -> None:
     with pytest.raises(gateway.GatewayError) as exc:
         gateway.normalize_status_body(body)
     assert exc.value.reason == "schema"
-    assert _request(_completion_service(body), "complete")["error_code"] == "schema"
+    reply = _request(_completion_service(body), "complete", payload=_make_llm_request(model="abc"))
+    assert reply["error_code"] == "schema" and reply["usage"] is None
     assert gateway._extract_error_usage(body, expected_model="abc") is None
     assert gateway._classify_llm_error_json(body) == "upstream"
     sock = _MemoryRawSocket(struct.pack("!I", len(body)) + body)
@@ -1974,6 +2020,36 @@ def test_ipc_deadline_capped(monkeypatch: pytest.MonkeyPatch, clock: _Clock, op:
     assert exc.value.reason == "ipc_unknown"
     assert clock.now - start == budget
     assert json.loads(sock._sent_buf[4:])["timeout_ms"] == (budget - 0.5) * 1000
+
+
+def test_ipc_request_limit_includes_envelope_before_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = gateway.GatewayClient("127.0.0.1:18081", ipc_token=_live_config().ipc_token, expected_mode="live")
+    request = _make_llm_request()
+    monkeypatch.setattr(gateway, "MAX_IPC_REQUEST_BYTES", len(gateway._encode_ipc_payload(request)))
+    create_socket = Mock(side_effect=AssertionError("Unexpected socket"))
+    monkeypatch.setattr(socket, "socket", create_socket)
+    with pytest.raises(gateway.GatewayError) as err:
+        client.complete_checked(request, time.monotonic() + 5)
+    assert err.value.reason == "limit"
+    create_socket.assert_not_called()
+
+
+@pytest.mark.parametrize("delay,expected_ms", [(1.0, 800), (1.75, 250), (2.0, None)])
+def test_ipc_budget_after_connect(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, delay: float, expected_ms: int | None
+) -> None:
+    sock = _MemoryRawSocket(clock=clock)
+    monkeypatch.setattr(sock, "connect", lambda addr: clock.advance(delay))
+    monkeypatch.setattr(socket, "socket", lambda *args: sock)
+    client = gateway.GatewayClient("127.0.0.1:18081", ipc_token=_live_config().ipc_token, expected_mode="live")
+    with pytest.raises(gateway.GatewayError) as err:
+        client.status(clock.now + 2)
+    assert sock.closed
+    if expected_ms is None:
+        assert err.value.reason == "timeout" and not sock._sent_buf
+    else:
+        assert err.value.reason == "ipc_unknown"
+        assert json.loads(sock._sent_buf[4:])["timeout_ms"] == expected_ms
 
 
 def test_ipc_socket_creation_and_partial_send(monkeypatch: pytest.MonkeyPatch) -> None:

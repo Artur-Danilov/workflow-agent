@@ -65,6 +65,8 @@ def test_t31_three_step_success_order_and_units(tmp_path: Path) -> None:
             },
         )
 
+        with pytest.raises(ValueError):
+            begin_call(db, run_id, None, "llm", 0)
         record_plan(db, run_id, ("git_status", "api_status", "create_file"))
 
         c1 = begin_call(db, run_id, 1, "git_status", 1)
@@ -175,8 +177,13 @@ def test_t31_schema_constraints_foreign_db_protection_and_close_on_error(tmp_pat
         # Partial unique index for seq IS NULL: duplicate (run_id, attempt=0) for llm.
         llm1 = begin_call(db, run_id, None, "llm", 0)
         assert llm1 > 0
-        with pytest.raises(sqlite3.IntegrityError):
+        with pytest.raises(ValueError):
             begin_call(db, run_id, None, "llm", 0)
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(
+                "INSERT INTO calls (run_id, kind, attempt, started_utc, status) VALUES (?, 'llm', 0, ?, 'running')",
+                (run_id, utc_now()),
+            )
 
         # Reject invalid begin_call: wrong kind for step, wrong attempt numbers, reopening terminal step.
         with pytest.raises(ValueError):
@@ -607,7 +614,7 @@ def test_t34_t35_t26_all_six_ops_and_no_secret_or_raw_data_in_db(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     db_path = tmp_path / "six_ops.sqlite3"
-    secret = "SECRET_MARKER_T34_NEVER_STORE"
+    secret = "SECRET_MARKER_NEVER_STORE"
     fake_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
     fake_file = "confidential_report.txt"
     fake_commit_date = "2026-12-23T00:00:00Z"
@@ -911,3 +918,76 @@ def test_t31_t32_strict_validation_lifecycle_and_ipc_bounds(tmp_path: Path) -> N
         finish_run(db, run_id, "ok", duration_ms=100)
         with pytest.raises(ValueError):
             finish_run(db, run_id, "error", duration_ms=110, reason="internal")
+
+
+def test_state_directory_has_one_writer(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    with open_metrics(state / "a.sqlite"):
+        assert (state / ".metrics.lock").is_file()
+        with pytest.raises(SessionLockError):
+            open_metrics(state / "b.sqlite")
+        assert not (state / "b.sqlite").exists()
+    with open_metrics(state / "b.sqlite") as session:
+        assert session.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def test_block_rejects_pending_step_with_active_call(tmp_path: Path) -> None:
+    with open_metrics(tmp_path / "state.sqlite") as session:
+        db = session.db
+        run_id = start_run(db, "cli_mock", "test", "a")
+        record_plan(db, run_id, ("git_status",))
+        begin_call(db, run_id, 1, "git_status", 1)
+        db.execute("UPDATE steps SET status = 'pending' WHERE run_id = ?", (run_id,))
+        with pytest.raises(ValueError):
+            record_block(db, run_id, 1, "execute", "protected_path")
+        assert db.execute("SELECT status FROM steps").fetchone() == ("pending",)
+        assert db.execute("SELECT COUNT(*) FROM blocks").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("status", ["ok", "error", "cancelled", "blocked", "skipped"])
+def test_block_preserves_step_and_requires_running_run(tmp_path: Path, status: str) -> None:
+    with open_metrics(tmp_path / "state.sqlite") as session:
+        db = session.db
+        run_id = start_run(db, "cli_mock", "test", "a")
+        record_plan(db, run_id, ("list_files",))
+        if status == "skipped":
+            db.execute("UPDATE steps SET status = 'skipped' WHERE run_id = ?", (run_id,))
+        else:
+            call = begin_call(db, run_id, 1, "list_files", 1)
+            with pytest.raises(ValueError):
+                record_block(db, run_id, 1, "execute", "protected_path")
+            reason = {"ok": None, "blocked": "refused", "error": "io", "cancelled": "interrupted"}[status]
+            outcome = {"status": status, "reason": reason, "duration_ms": 5}
+            if status == "error":
+                outcome["bytes_out"] = ToolError("io", "Cannot scan workspace directory").bytes_out
+            finish_call(db, call, outcome)
+
+        query = "SELECT status, reason, duration_ms FROM steps WHERE run_id = ?"
+        before = db.execute(query, (run_id,)).fetchone()
+        assert before[0] == status
+        if status == "blocked":
+            assert record_block(db, run_id, 1, "execute", "protected_path") > 0
+        else:
+            with pytest.raises(ValueError):
+                record_block(db, run_id, 1, "execute", "protected_path")
+        assert db.execute(query, (run_id,)).fetchone() == before
+        finish_run(db, run_id, "error", 10, reason="internal")
+        with pytest.raises(ValueError):
+            record_block(db, run_id, None, "plan", "protected_path")
+        assert db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0] == int(status == "blocked")
+
+
+@pytest.mark.parametrize("mode", sorted(metrics.ALLOWED_MODES))
+def test_preview_completion_requires_preview_or_experiment(tmp_path: Path, mode: str) -> None:
+    with open_metrics(tmp_path / "metrics.sqlite") as session:
+        db = session.db
+        run_id = start_run(db, mode, "test", "a")
+        record_plan(db, run_id, ("git_status",))
+        if mode in {"cli_mock", "cli_live"}:
+            with pytest.raises(ValueError):
+                finish_run(db, run_id, "ok", 1, reason="preview")
+            assert db.execute("SELECT status FROM steps").fetchone() == ("pending",)
+        else:
+            finish_run(db, run_id, "ok", 1, reason="preview")
+            assert db.execute("SELECT status, reason FROM steps").fetchone() == ("skipped", "preview")

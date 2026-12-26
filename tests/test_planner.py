@@ -623,6 +623,11 @@ def test_schema_contract_matches_planner_examples(tmp_path: Path) -> None:
 def test_build_prompt_variants_filtering_and_llm_integration(tmp_path: Path) -> None:
     full_prompt = build_prompt("a", ALL_OPS)
     assert len(full_prompt.encode("utf-8")) <= MAX_PROMPT_BYTES
+    assert "sources у create_file содержит 1..2" in full_prompt
+    for source in ("git_status", "api_status"):
+        prompt = build_prompt("a", (source, "create_file"))
+        assert f"sources у create_file содержит 1 целый номер предыдущего шага {source}" in prompt
+        assert "1..2" not in prompt
     for op in ALL_OPS:
         assert op in full_prompt
 

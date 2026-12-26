@@ -57,7 +57,8 @@ _SECRET_PATTERNS = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}"),
     re.compile(
-        r"(?i)(?:['\"])?\b(?:LLM_API_KEY|OPENAI_API_KEY|API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PASSWORD)\b"
+        r"(?i)(?:['\"])?\b(?:GATEWAY_IPC_TOKEN|LLM_API_KEY|OPENAI_API_KEY|API_KEY|"
+        r"SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PASSWORD)\b"
         r"(?:['\"])?\s*[:=]\s*(?:\"[^\"]{8,}\"|'[^']{8,}'|[^\s'\"]{8,})"
     ),
 )
@@ -80,6 +81,8 @@ class LLMError(Exception):
         message: str,
         *,
         blocked: bool = False,
+        auth_error: bool = False,
+        kind: str | None = None,
         attempts: list[dict[str, Any]] | None = None,
         usage: dict[str, Any] | None = None,
     ) -> None:
@@ -88,6 +91,8 @@ class LLMError(Exception):
         super().__init__(message)
         self.reason = reason
         self.blocked = blocked
+        self.auth_error = auth_error
+        self.kind = kind
         self.attempts: list[dict[str, Any]] = list(attempts) if attempts else []
         # Usage can only be attached when at least one upstream attempt occurred.
         self.usage: dict[str, Any] | None = (
@@ -304,6 +309,8 @@ def request_plan(
             error.reason,
             safe_message,
             blocked=error.blocked,
+            auth_error=error.auth_error,
+            kind=error.kind,
             attempts=validated_attempts,
             usage=safe_usage,
         ) from None
@@ -344,6 +351,7 @@ def request_plan(
         raise LLMError(
             "schema",
             "LLM response model does not match requested model",
+            kind="model_mismatch",
             attempts=attempts,
             usage=usage_dict,
         )
@@ -372,23 +380,23 @@ def request_plan(
         )
 
     refusal = message.get("refusal")
-    if refusal is not None:
-        if not isinstance(refusal, str):
-            raise LLMError("schema", "Invalid refusal field in LLM response", attempts=attempts, usage=usage_dict)
-        if refusal.strip():
-            raise LLMError(
-                "refused",
-                "Model refused to fulfill the request",
-                blocked=True,
-                attempts=attempts,
-                usage=usage_dict,
-            )
-
+    if refusal is not None and not isinstance(refusal, str):
+        raise LLMError("schema", "Invalid refusal field in LLM response", attempts=attempts, usage=usage_dict)
     if finish_reason == "content_filter":
         raise LLMError(
             "policy",
             "Provider content filter blocked the response",
             blocked=True,
+            kind="content_filter",
+            attempts=attempts,
+            usage=usage_dict,
+        )
+    if refusal and refusal.strip():
+        raise LLMError(
+            "refused",
+            "Model refused to fulfill the request",
+            blocked=True,
+            kind="refusal",
             attempts=attempts,
             usage=usage_dict,
         )

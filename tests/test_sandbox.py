@@ -59,6 +59,22 @@ def test_restricted_tool_path_on_any_platform(raw: str) -> None:
         validate_tool_path(raw)
 
 
+@pytest.mark.parametrize("raw", [
+    r"\\server\share\file", "//server/share/file", r"\\?\UNC\server\share\file",
+    r"\\?\C:\file", r"\\.\PhysicalDrive0", r"\\.\pipe\name", "//?/C:/file",
+])
+def test_unc_and_device_paths_rejected_without_filesystem(raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_access(*args, **kwargs):
+        pytest.fail("Tool path validation accessed the filesystem")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", unexpected_access)
+        patch.setattr(Path, "stat", unexpected_access)
+        patch.setattr(Path, "lstat", unexpected_access)
+        with pytest.raises(PermissionError):
+            validate_tool_path(raw)
+
+
 def test_absolute_workspace_path_is_not_a_tool_path(tmp_path: Path) -> None:
     target = tmp_path / "report.txt"
     raw_target = str(target)
@@ -164,7 +180,7 @@ def test_absolute_path_outside_workspace(tmp_path: Path) -> None:
         ".git", ".git/config", ".git/HEAD", "repo/.git/hooks/pre-commit",
         "repo/.GiT/config", ".env", ".ENV", "app/.env.local", "app/.ENV.LOCAL",
         ".venv", ".venv/pyvenv.cfg", "sub/.VeNv/lib/a.py",
-        "AGENTS.md", "agents.md", ".codex/config.toml", ".agents/settings.json",
+        "Agents.md", "agents.md", ".codex/config.toml", ".agents/settings.json",
         "agent.yaml", "keys/private.pem", "keys/PRIVATE.PEM",
         "server.key", "SERVER.KEY", "cert.p12", "id_ed25519", ".ssh/config",
     ],

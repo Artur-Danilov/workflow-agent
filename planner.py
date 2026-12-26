@@ -106,6 +106,8 @@ def _build_summary_sources_rule(allowed_set: frozenset[str]) -> str:
     allowed_sources = [op for op in ("git_status", "api_status") if op in allowed_set]
     if not allowed_sources:
         return "5. Для create_file в этом запуске используй только поле text (источники сводки недоступны)."
+    if len(allowed_sources) == 1:
+        return f"5. Поле sources у create_file содержит 1 целый номер предыдущего шага {allowed_sources[0]} (начиная с 1)."
     sources_text = " и ".join(allowed_sources)
     return (
         f"5. Поле sources у create_file содержит 1..2 различных целых номера (начиная с 1) "

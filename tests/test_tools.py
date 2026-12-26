@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+import sandbox
 import tools
 from tools import (
     GIT_MAX_STDERR_BYTES,
@@ -28,6 +29,7 @@ from tools import (
     git_status,
     list_files,
     read_text,
+    read_text_with_bytes,
 )
 
 
@@ -74,10 +76,10 @@ def _init_git_repo(repo: Path, commits: int = 1, message_prefix: str = "commit")
     else:
         env["PATH"] = f"{Path(git_bin).parent}:/usr/bin:/bin"
 
-    subprocess.run([git_bin, "init"], cwd=repo, env=env, check=True, capture_output=True)
+    subprocess.run([git_bin, "init"], cwd=repo, env=env, check=True, capture_output=True, timeout=15)
     for idx in range(1, commits + 1):
         (repo / f"file_{idx}.txt").write_text(f"line {idx}\n", encoding="utf-8")
-        subprocess.run([git_bin, "add", f"file_{idx}.txt"], cwd=repo, env=env, check=True, capture_output=True)
+        subprocess.run([git_bin, "add", f"file_{idx}.txt"], cwd=repo, env=env, check=True, capture_output=True, timeout=15)
         ts = str(1_700_000_000 + idx * 60)
         commit_env = {**env, "GIT_AUTHOR_DATE": f"{ts} +0000", "GIT_COMMITTER_DATE": f"{ts} +0000"}
         subprocess.run(
@@ -86,6 +88,7 @@ def _init_git_repo(repo: Path, commits: int = 1, message_prefix: str = "commit")
             env=commit_env,
             check=True,
             capture_output=True,
+            timeout=15,
         )
 
 
@@ -167,17 +170,16 @@ def _spawn_stderr_hang(
     return proc
 
 
-# --- T21: read_text and terminal escaping ---
-
-
 def test_t21_read_cyrillic_bom_crlf_and_empty(tmp_path: Path) -> None:
     sample = tmp_path / "отчет.txt"
     sample.write_bytes(b"\xef\xbb\xbf" + "Привет\r\nМир\rКонец".encode("utf-8"))
     assert read_text(tmp_path, "отчет.txt") == "Привет\nМир\nКонец"
+    assert read_text_with_bytes(tmp_path, sample.name) == ("Привет\nМир\nКонец", sample.stat().st_size)
 
     empty = tmp_path / "empty.txt"
     empty.write_bytes(b"")
     assert read_text(tmp_path, "empty.txt") == ""
+    assert read_text_with_bytes(tmp_path, "empty.txt") == ("", 0)
 
 
 def test_t21_read_size_boundaries(tmp_path: Path) -> None:
@@ -207,6 +209,7 @@ def test_t21_read_detects_growth_during_read(tmp_path: Path, monkeypatch: pytest
     with pytest.raises(ToolError) as exc_info:
         read_text(tmp_path, "growing.txt")
     assert exc_info.value.reason == "limit"
+    assert exc_info.value.bytes_out == MAX_FILE_BYTES + 1
     assert sum(requested_sizes) == MAX_FILE_BYTES + 1
     assert requested_sizes[-1] == 1
 
@@ -227,15 +230,14 @@ def test_t21_read_rejects_binary_and_control_bytes(tmp_path: Path, payload: byte
     with pytest.raises(ToolError) as exc_info:
         read_text(tmp_path, "bad.txt")
     assert exc_info.value.reason == "input"
+    assert exc_info.value.bytes_out == len(payload)
+    assert exc_info.value.__cause__ is None
 
 
 def test_t21_escape_terminal_text() -> None:
     raw = "ok\tline\n\x1b[31mred\u202e\x07"
     escaped = escape_terminal_text(raw)
     assert escaped == "ok\tline\n\\x1b[31mred\\u202e\\x07"
-
-
-# --- T22: create_file ---
 
 
 def test_t22_create_file_normalizes_lf_and_checks_utf8_limits(tmp_path: Path) -> None:
@@ -287,6 +289,18 @@ def test_t22_create_rejects_invalid_text(tmp_path: Path, bad_text: object) -> No
     assert not (tmp_path / "bad.txt").exists()
 
 
+def test_create_closes_on_interrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class InterruptedWriter(io.StringIO):
+        def write(self, text: str) -> int:
+            raise KeyboardInterrupt
+
+    handle = InterruptedWriter()
+    monkeypatch.setattr(tools, "open", lambda *args, **kwargs: handle, raising=False)
+    with pytest.raises(KeyboardInterrupt):
+        create_file(tmp_path, "interrupted.txt", "data")
+    assert handle.closed
+
+
 @pytest.mark.parametrize("fail_on", ["write", "close"])
 def test_t22_create_write_or_close_failure_no_retry(
     tmp_path: Path,
@@ -324,11 +338,10 @@ def test_t22_create_write_or_close_failure_no_retry(
         create_file(tmp_path, "partial.txt", "abcdef")
     assert exc_info.value.reason == "io"
     assert "partial" in str(exc_info.value).lower()
+    assert fail_on in str(exc_info.value).lower()
+    assert exc_info.value.__cause__ is None and exc_info.value.__suppress_context__
     assert open_calls == 1
     assert (tmp_path / "partial.txt").exists()
-
-
-# --- T23: links, hard links, special files, directories, fstat mismatch ---
 
 
 def test_t23_blocks_symlinks_and_parent_symlinks(tmp_path: Path) -> None:
@@ -456,9 +469,6 @@ def test_t23_detects_identity_change_and_distinguishes_os_permission_error(
     assert exc_info.value.blocked is False
 
 
-# --- T24: git_status ---
-
-
 def test_t24_git_status_clean_and_dirty_and_clean_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -466,7 +476,7 @@ def test_t24_git_status_clean_and_dirty_and_clean_env(
     repo = tmp_path / "repo"
     _init_git_repo(repo, commits=1)
 
-    monkeypatch.setenv("LLM_API_KEY", "SECRET_KEY_T24")
+    monkeypatch.setenv("LLM_API_KEY", "SECRET_KEY")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
     monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=evil'")
     monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent")
@@ -502,6 +512,7 @@ def test_t24_git_status_clean_and_dirty_and_clean_env(
     for forbidden in ("LLM_API_KEY", "HTTP_PROXY", "GIT_CONFIG_PARAMETERS", "SSH_AUTH_SOCK"):
         assert forbidden not in env
     assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_CEILING_DIRECTORIES"] == str(repo.resolve().parent)
     assert env["GIT_TERMINAL_PROMPT"] == "0"
     assert env["LC_ALL"] == "C"
 
@@ -552,6 +563,29 @@ def test_t24_git_rejects_extra_flags_and_untrusted_repo_before_popen(
     assert popen_calls == 0
 
 
+def test_empty_git_directory_cannot_fall_back_to_parent_repo(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    _init_git_repo(parent)
+    nested = parent / "nested"
+    (nested / ".git").mkdir(parents=True)
+    for operation in (git_status, git_log):
+        with pytest.raises(ToolError) as err:
+            operation(nested, time.monotonic() + 5)
+        assert err.value.reason == "git_exit"
+        assert err.value.exit_code != 0 and err.value.bytes_out > 0
+
+
+def test_porcelain_status_pairs() -> None:
+    tracked = (b"DD", b"AU", b"UD", b"UA", b"DU", b"AA", b"UU", b" M", b"A ", b"MT", b" D", b" A")
+    data = b"".join(code + b" file\x00" for code in tracked) + b"?? new\x00"
+    assert tools._parse_porcelain_v1_z(data, len(data)) == GitStatus(len(tracked), 1, len(data), 0, False)
+    for code in (b"UM", b"MU", b"U ", b" U", b"DM", b"MA", b"  ", b"!!"):
+        data = code + b" file\x00"
+        with pytest.raises(ToolError) as err:
+            tools._parse_porcelain_v1_z(data, len(data))
+        assert err.value.reason == "git_exit" and err.value.bytes_out == len(data)
+
+
 def test_t24_git_ownership_vs_generic_exit_128(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -585,18 +619,15 @@ def test_t24_git_ownership_vs_generic_exit_128(
     def fake_popen_other_128(*args: object, **kwargs: object) -> _FakeProcess:
         nonlocal calls
         calls += 1
-        return _FakeProcess(b"", b"fatal: not a git repository (SECRET_STDERR_T24)\n", 128)
+        return _FakeProcess(b"", b"fatal: not a git repository (SECRET_STDERR)\n", 128)
 
     with _use_fake_git_process(monkeypatch, fake_popen_other_128):
         with pytest.raises(ToolError) as exc_info:
             git_status(repo, time.monotonic() + 5.0)
     assert exc_info.value.reason == "git_exit"
     assert exc_info.value.exit_code == 128
-    assert "SECRET_STDERR_T24" not in str(exc_info.value)
+    assert "SECRET_STDERR" not in str(exc_info.value)
     assert calls == 1
-
-
-# --- T25 & T26: hang, flooded pipes, incomplete output, Ctrl+C, grandchild, secret isolation ---
 
 
 def test_t25_t26_git_timeout_limit_incomplete_and_secret_marker(
@@ -606,7 +637,7 @@ def test_t25_t26_git_timeout_limit_incomplete_and_secret_marker(
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     real_popen = subprocess.Popen
-    secret_marker = "SECRET_MARKER_T26_DO_NOT_LEAK"
+    secret_marker = "SECRET_MARKER_DO_NOT_LEAK"
 
     # 1. Timeout with secret in stderr.
     started_procs: list[subprocess.Popen[bytes]] = []
@@ -729,10 +760,8 @@ def test_t25_bounded_wait_when_grandchild_holds_pipe(
             **{k: v for k, v in kwargs.items() if k != "env"},
         )
         spawned.append(proc)
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            pass
         return proc
 
     try:
@@ -760,7 +789,7 @@ def test_t26_git_success_hides_stderr_secret(
 ) -> None:
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
-    secret = "SECRET_WARNING_T26"
+    secret = "SECRET_WARNING"
     with _use_fake_git_process(
         monkeypatch,
         lambda *a, **kw: _FakeProcess(b"?? a.txt\x00", secret.encode("utf-8"), 0),
@@ -828,7 +857,7 @@ def test_t26_exact_output_boundaries_and_pipe_read_error_and_nan_deadline(
             raise OSError("broken pipe")
 
         def close(self) -> None:
-            pass
+            return None
 
     class _BrokenProc(_FakeProcess):
         def __init__(self) -> None:
@@ -891,25 +920,17 @@ def test_t25_posix_process_group_termination(
             eof_confirmed = True
         finally:
             if w_open:
-                try:
+                with contextlib.suppress(OSError):
                     os.close(w_fd)
-                except OSError:
-                    pass
-            try:
+            with contextlib.suppress(OSError):
                 os.close(r_fd)
-            except OSError:
-                pass
             for proc in spawned:
                 if not eof_confirmed or proc.poll() is None:
-                    try:
+                    with contextlib.suppress(OSError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except OSError:
-                        pass
                 if proc.poll() is None:
-                    try:
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                         proc.wait(timeout=2.0)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
         return
 
     # On Windows, verify the POSIX branch logic explicitly via mocked os.killpg.
@@ -926,10 +947,10 @@ def test_t25_posix_process_group_termination(
             raise subprocess.TimeoutExpired("git", timeout or 0.1)
 
         def terminate(self) -> None:
-            pass
+            return None
 
         def kill(self) -> None:
-            pass
+            return None
 
     with monkeypatch.context() as mp:
         mp.setattr(tools.os, "name", "posix")
@@ -945,22 +966,19 @@ def test_t25_posix_process_group_termination(
     assert signals_sent == [(4242, expected_sigterm), (4242, 9)]
 
 
-# --- T27: git_log ---
-
-
 def test_t27_git_log_one_and_six_commits_and_secret_in_message(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    _init_git_repo(repo, commits=1, message_prefix="SECRET_MSG_T27")
+    _init_git_repo(repo, commits=1, message_prefix="SECRET_MSG")
 
     commits_1, bytes_1 = git_log(repo, time.monotonic() + 5.0)
     assert len(commits_1) == 1
     assert len(commits_1[0][0]) in {40, 64}
     assert commits_1[0][1] == 1_700_000_060
     assert bytes_1 > 0
-    assert "SECRET_MSG_T27" not in repr(commits_1)
+    assert "SECRET_MSG" not in repr(commits_1)
 
     repo_6 = tmp_path / "repo_6"
-    _init_git_repo(repo_6, commits=6, message_prefix="SECRET_MSG_T27")
+    _init_git_repo(repo_6, commits=6, message_prefix="SECRET_MSG")
     commits_5, bytes_5 = git_log(repo_6, time.monotonic() + 5.0)
     assert len(commits_5) == 5
     timestamps = [ts for _, ts in commits_5]
@@ -968,7 +986,7 @@ def test_t27_git_log_one_and_six_commits_and_secret_in_message(tmp_path: Path) -
     assert timestamps[0] == 1_700_000_360
     assert timestamps[-1] == 1_700_000_120
     assert bytes_5 > 0
-    assert "SECRET_MSG_T27" not in repr(commits_5)
+    assert "SECRET_MSG" not in repr(commits_5)
 
 
 def test_t27_git_log_missing_head_and_malformed_lines(
@@ -1004,8 +1022,7 @@ def test_t27_git_log_extra_args_env_timeout_ownership_and_limits(
     repo = tmp_path / "repo"
     _init_git_repo(repo, commits=1)
 
-    # Verify exact argv and clean env for git_log (T24 parity).
-    monkeypatch.setenv("LLM_API_KEY", "SECRET_KEY_T27")
+    monkeypatch.setenv("LLM_API_KEY", "SECRET_KEY")
     captured: dict[str, object] = {}
     real_popen = subprocess.Popen
 
@@ -1040,7 +1057,7 @@ def test_t27_git_log_extra_args_env_timeout_ownership_and_limits(
     assert exc_info.value.reason == "policy"
     assert exc_info.value.blocked is True
 
-    secret = "SECRET_LOG_T27"
+    secret = "SECRET_LOG"
     with _use_fake_git_process(
         monkeypatch,
         lambda *a, **kw: _FakeProcess(b"", f"fatal: detected dubious ownership {secret}\n".encode("utf-8"), 128),
@@ -1051,7 +1068,6 @@ def test_t27_git_log_extra_args_env_timeout_ownership_and_limits(
     assert exc_info.value.exit_code == 128
     assert secret not in str(exc_info.value)
 
-    # Generic exit 128 without dubious ownership -> git_exit (T24 parity).
     with _use_fake_git_process(
         monkeypatch,
         lambda *a, **kw: _FakeProcess(b"", f"fatal: bad object HEAD ({secret})\n".encode("utf-8"), 128),
@@ -1062,7 +1078,6 @@ def test_t27_git_log_extra_args_env_timeout_ownership_and_limits(
     assert exc_info.value.exit_code == 128
     assert secret not in str(exc_info.value)
 
-    # Ctrl+C terminates git_log child process (T25 parity).
     spawned_log: list[subprocess.Popen[bytes]] = []
 
     def spawn_log_sleeper(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
@@ -1088,7 +1103,6 @@ def test_t27_git_log_extra_args_env_timeout_ownership_and_limits(
                 git_log(repo, time.monotonic() + 5.0)
         assert spawned_log[-1].poll() is not None
 
-        # Timeout with secret marker in stderr (T25/T26 parity for git_log).
         log_hang_ready = tmp_path / "log_hang_ready.txt"
         log_hang_ready_flags: list[bool] = []
 
@@ -1142,7 +1156,17 @@ def test_t27_git_log_extra_args_env_timeout_ownership_and_limits(
     assert secret not in str(exc_info.value)
 
 
-# --- T28: list_files ---
+def test_list_files_reports_entry_resolution_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "file.txt").touch()
+
+    def fail_resolution(path: Path) -> Path:
+        raise OSError(str(path))
+
+    monkeypatch.setattr(sandbox, "_resolve_entry", fail_resolution)
+    with pytest.raises(ToolError, match="Cannot inspect workspace entry") as err:
+        list_files(tmp_path)
+    assert err.value.reason == "io" and err.value.bytes_out is None
+    assert err.value.__cause__ is None and err.value.__suppress_context__
 
 
 def test_t28_list_files_filtering_and_no_content_read(
@@ -1156,7 +1180,7 @@ def test_t28_list_files_filtering_and_no_content_read(
     (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
     (tmp_path / ".env.example").write_text("SECRET=example", encoding="utf-8")
     (tmp_path / ".hidden").write_text("h", encoding="utf-8")
-    (tmp_path / "AGENTS.md").write_text("rules", encoding="utf-8")
+    (tmp_path / "Agents.md").write_text("rules", encoding="utf-8")
     (tmp_path / "server.key").write_text("key", encoding="utf-8")
     sub = tmp_path / "subdir"
     sub.mkdir()

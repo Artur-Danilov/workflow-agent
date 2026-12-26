@@ -1431,6 +1431,12 @@ class GatewayService:
         except GatewayError as err:
             return self._err_resp(request_id, err.reason, blocked=err.blocked, attempts=[])
 
+        system, user = payload["messages"]
+        fields = (payload["model"], system["content"], user["content"])
+        for secret in (self.config.ipc_token, self.config.api_key):
+            if secret and any(secret in field for field in fields):
+                return self._err_resp(request_id, "policy", blocked=True, attempts=[])
+
         if not self._llm_limiter.try_acquire():
             return self._err_resp(request_id, "rate_limit", blocked=False, attempts=[])
 
@@ -1456,36 +1462,24 @@ class GatewayService:
         if err_reason is not None or http_res is None:
             return self._err_resp(request_id, err_reason or "upstream", blocked=blocked, attempts=attempts)
 
-        expected_model = payload["model"]
-        if http_res.status_code == 429:
-            attempt["status"] = "error"
-            attempt["reason"] = "rate_limit"
-            err_usage = _extract_error_usage(
-                http_res.body, expected_model=expected_model, api_key=self.config.api_key
-            )
-            return self._err_resp(request_id, "rate_limit", blocked=False, attempts=attempts, usage=err_usage)
-        if http_res.status_code in {401, 403}:
-            attempt["status"] = "error"
-            attempt["reason"] = "upstream"
-            err_usage = _extract_error_usage(
-                http_res.body, expected_model=expected_model, api_key=self.config.api_key
+        def completion_error(reason: str, *, auth_error: bool = False) -> dict[str, Any]:
+            attempt.update(status="error", reason=reason)
+            usage = _extract_error_usage(
+                http_res.body, expected_model=payload["model"], api_key=self.config.api_key
             )
             return self._err_resp(
-                request_id, "upstream", blocked=False, attempts=attempts, usage=err_usage, auth_error=True
+                request_id, reason, blocked=False, attempts=attempts, usage=usage, auth_error=auth_error
             )
-        if http_res.status_code < 200 or http_res.status_code >= 300:
-            classified = _classify_llm_error_json(http_res.body)
-            attempt["status"] = "error"
-            attempt["reason"] = classified
-            err_usage = _extract_error_usage(
-                http_res.body, expected_model=expected_model, api_key=self.config.api_key
-            )
-            return self._err_resp(request_id, classified, blocked=False, attempts=attempts, usage=err_usage)
+
+        if http_res.status_code == 429:
+            return completion_error("rate_limit")
+        if http_res.status_code in {401, 403}:
+            return completion_error("upstream", auth_error=True)
+        if not 200 <= http_res.status_code < 300:
+            return completion_error(_classify_llm_error_json(http_res.body))
 
         if not _is_json_content_type(http_res.headers):
-            attempt["status"] = "error"
-            attempt["reason"] = "schema"
-            return self._err_resp(request_id, "schema", blocked=False, attempts=attempts)
+            return completion_error("schema")
 
         try:
             decoded = _strict_json_loads(http_res.body)
@@ -1493,12 +1487,10 @@ class GatewayService:
             response = self._ok_resp(request_id, data, attempts)
             encoded = _encode_ipc_payload(response)
         except (ValueError, RecursionError):
-            attempt.update(status="error", reason="schema")
-            return self._err_resp(request_id, "schema", blocked=False, attempts=attempts)
+            return completion_error("schema")
 
         if len(encoded) > MAX_IPC_RESPONSE_BYTES:
-            attempt.update(status="error", reason="limit")
-            return self._err_resp(request_id, "limit", blocked=False, attempts=attempts)
+            return completion_error("limit")
         return response
 
     def _handle_status(self, request_id: str, payload: Any, timeout_ms: int) -> dict[str, Any]:
@@ -1967,6 +1959,9 @@ class GatewayClient:
             "payload": payload,
         }
 
+        if len(_encode_ipc_payload(request_frame)) > MAX_IPC_REQUEST_BYTES:
+            raise GatewayError("limit", "IPC frame exceeds maximum size")
+
         if self._kind == "unix" and not hasattr(socket, "AF_UNIX"):
             raise GatewayError("input", "Unix sockets are not supported on this platform")
         family = socket.AF_UNIX if self._kind == "unix" else socket.AF_INET
@@ -1987,6 +1982,12 @@ class GatewayClient:
             except OSError:
                 raise GatewayError("upstream", "Unable to connect to gateway IPC endpoint") from None
 
+            remaining = ipc_deadline - time.monotonic()
+            if remaining <= 0:
+                raise GatewayError("timeout", "Gateway IPC send deadline expired")
+            # Leave time for the gateway to return attempt metadata over IPC.
+            reserve = 0.2 if remaining > 0.5 else 0.0
+            request_frame["timeout_ms"] = max(1, int(min(remaining - reserve, max_budget) * 1000))
             try:
                 _send_ipc_frame(sock, request_frame, ipc_deadline, MAX_IPC_REQUEST_BYTES)
             except GatewayError:
@@ -2043,20 +2044,27 @@ class GatewayClient:
             raise GatewayError("ipc_unknown", "Inconsistent success response from gateway", attempts=attempts)
         return resp["data"], attempts
 
+    def complete_checked(
+        self, request: dict[str, Any], deadline: float
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        data, attempts = self._call("complete", request, deadline)
+        if not isinstance(data, dict):
+            raise GatewayError("schema", "Gateway returned non-object completion data", attempts=attempts)
+        return data, attempts
+
     def complete(self, request: dict[str, Any], deadline: float) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         try:
-            data, attempts = self._call("complete", request, deadline)
+            return self.complete_checked(request, deadline)
         except GatewayError as err:
             raise LLMError(
                 err.reason,
                 "Gateway request failed",
                 blocked=err.blocked,
+                auth_error=err.auth_error,
+                kind="auth_error" if err.auth_error else None,
                 attempts=err.attempts,
                 usage=err.usage,
             ) from None
-        if not isinstance(data, dict):
-            raise LLMError("schema", "Gateway returned non-object completion data", attempts=attempts)
-        return data, attempts
 
     def status(self, deadline: float) -> tuple[str, list[dict[str, Any]]]:
         data, attempts = self._call("status", {}, deadline)
