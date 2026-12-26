@@ -282,7 +282,7 @@ def _run_http_with_memory_response(
             endpoint=ep,
             headers=headers or {},
             body=body,
-            deadline=time.monotonic() + 5.0 if deadline is None else deadline,
+            deadline=gateway.time.monotonic() + 5.0 if deadline is None else deadline,
             max_body_bytes=max_body_bytes,
             allow_private=allow_private,
             resolver=fake_dns,
