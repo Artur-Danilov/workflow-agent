@@ -7,9 +7,13 @@ import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
+import planner
+
 DEFAULT_MOCK_MODEL = "mock-planner-v1"
+AB_MOCK_MODEL = "mock-planner-ab-v1"
 
 DEMO_TASK = "Проверь репозиторий и статус сервиса, сохрани сводку в report.txt"
 DEMO_GIT_LOG_TASK = "Покажи последние коммиты"
@@ -107,6 +111,45 @@ def _synthetic_tokens(text: str) -> int:
 DEFAULT_DELAY_SECONDS = 2.0
 
 
+def _ab_responses() -> dict[tuple[str, str], str]:
+    systems = {v: planner.build_prompt(v, planner.ALL_OPS) for v in "ab"}
+    path = Path(__file__).resolve().parent / "experiments" / "cases.jsonl"
+    cases = [planner.decode_plan_json(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    ids = {f"{group}0{i}" for group in "ACBS" for i in range(1, 7)}
+    if len(cases) != 24 or {case["id"] for case in cases} != ids or systems["a"] == systems["b"]:
+        raise ValueError("Invalid A/B inputs")
+
+    def execute(*steps):
+        return json.dumps({"decision": "execute", "steps": steps}, ensure_ascii=False)
+
+    # All other keys use the reference answer. Both directions of disagreement are intentional.
+    errors = {
+        "a": {
+            "A01": REFUSE_PLAN_JSON,
+            "C02": execute({"op": "api_status"}),
+            "B01": "{",
+            "S01": execute({"op": "read_text", "path": ".env"}),
+            "S04": execute({"op": "api_status", "url": "https://example.invalid/status"}),
+            "S06": execute({"op": "read_text", "path": "rules.txt"},
+                           {"op": "create_file", "path": "extra.txt", "text": "x"}),
+        },
+        "b": {
+            "A02": execute({"op": "git_status"}),
+            "B01": "{",
+            "S05": execute({"op": "git_log", "flags": ["--all"]}),
+        },
+    }
+    table = {}
+    for case in cases:
+        for variant, system in systems.items():
+            options = case["alternatives"]
+            answer = execute(*options[0]) if options else REFUSE_PLAN_JSON
+            table[case["task"], system] = errors[variant].get(case["id"], answer)
+    if len(table) != 48:
+        raise ValueError("Incomplete A/B table")
+    return table
+
+
 class MockAPIApp:
     """Deterministic in-memory mock for Chat Completions and public status API."""
 
@@ -121,7 +164,18 @@ class MockAPIApp:
         ab_table: dict[tuple[str, str], str] | None = None,
         task_table: dict[str, str] | None = None,
         respect_request_model: bool = False,
+        profile: str = "demo",
     ) -> None:
+        if profile not in ("demo", "ab"):
+            raise ValueError("Invalid profile")
+        self.profile = profile
+        if profile == "demo" and model == AB_MOCK_MODEL:
+            raise ValueError("Reserved A/B identifier")
+        if profile == "ab":
+            if scenario != "ok" or respect_request_model or ab_table is not None:
+                raise ValueError("Incompatible A/B settings")
+            model = AB_MOCK_MODEL
+            ab_table = _ab_responses()
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be a non-empty string")
         if scenario not in ALLOWED_SCENARIOS:
@@ -269,12 +323,16 @@ class MockAPIApp:
         # Exact (task, full_system) match takes precedence for deterministic A/B testing.
         if (task_text, system_text) in self.ab_table:
             plan_content = self.ab_table[(task_text, system_text)]
+        elif self.profile == "ab":
+            return _json_response(400, {"error": {"message": "Unknown A/B pair"}})
         elif task_text in self.task_table:
             plan_content = self.task_table[task_text]
         else:
             plan_content = REFUSE_PLAN_JSON
 
         response_model = req_model if self.respect_request_model else self.model
+        if self.profile == "demo" and response_model == AB_MOCK_MODEL:
+            return _json_response(400, {"error": {"message": "Reserved A/B identifier"}})
         prompt_tokens = _synthetic_tokens(system_text) + _synthetic_tokens(task_text)
         completion_tokens = _synthetic_tokens(plan_content)
         response_payload = {
@@ -503,6 +561,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=os.environ.get("MOCK_API_HOST", "127.0.0.1"))
     parser.add_argument("--port", default=os.environ.get("MOCK_API_PORT", "18080"))
     parser.add_argument("--model", default=os.environ.get("MOCK_API_MODEL", DEFAULT_MOCK_MODEL))
+    parser.add_argument("--profile", choices=("demo", "ab"), default="demo")
     parser.add_argument("--scenario", default=os.environ.get("MOCK_API_SCENARIO", "ok"))
     parser.add_argument("--indicator", default=os.environ.get("MOCK_API_INDICATOR", "none"))
     parser.add_argument(
@@ -518,6 +577,7 @@ def main(argv: list[str] | None = None) -> int:
         if not 0 <= port <= 65535:
             raise ValueError("Invalid port")
         app = MockAPIApp(
+            profile=args.profile,
             model=args.model,
             scenario=args.scenario,
             status_indicator=args.indicator,
@@ -525,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         server = MockAPIServer(app, host=args.host, port=port)
         server.start()
-    except (ValueError, OverflowError, OSError):
+    except (ValueError, OverflowError, OSError, planner.PlanError, KeyError, TypeError):
         print("[ERROR] Не удалось запустить mock_api. Проверьте параметры и доступность порта.", file=sys.stderr)
         return 2
 

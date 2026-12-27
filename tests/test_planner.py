@@ -22,6 +22,7 @@ from planner import (
     PlanError,
     Step,
     build_prompt,
+    decode_plan_json,
     parse_plan,
     render_summary,
 )
@@ -620,12 +621,13 @@ def test_schema_contract_matches_planner_examples(tmp_path: Path) -> None:
     assert len(all_six_plan.steps) == 6
 
 
-def test_build_prompt_variants_filtering_and_llm_integration(tmp_path: Path) -> None:
-    full_prompt = build_prompt("a", ALL_OPS)
+@pytest.mark.parametrize("variant", ["a", "b"])
+def test_build_prompt_variants_filtering_and_llm_integration(tmp_path: Path, variant) -> None:
+    full_prompt = build_prompt(variant, ALL_OPS)
     assert len(full_prompt.encode("utf-8")) <= MAX_PROMPT_BYTES
     assert "sources у create_file содержит 1..2" in full_prompt
     for source in ("git_status", "api_status"):
-        prompt = build_prompt("a", (source, "create_file"))
+        prompt = build_prompt(variant, (source, "create_file"))
         assert f"sources у create_file содержит 1 целый номер предыдущего шага {source}" in prompt
         assert "1..2" not in prompt
     for op in ALL_OPS:
@@ -633,24 +635,24 @@ def test_build_prompt_variants_filtering_and_llm_integration(tmp_path: Path) -> 
 
     # Without Git operations, Git ops must not appear anywhere in the prompt.
     no_git_ops = ("list_files", "read_text", "api_status", "create_file")
-    no_git_prompt = build_prompt("a", no_git_ops)
+    no_git_prompt = build_prompt(variant, no_git_ops)
     assert "git_status" not in no_git_prompt
     assert "git_log" not in no_git_prompt
     assert "api_status" in no_git_prompt
     assert len(no_git_prompt.encode("utf-8")) <= MAX_PROMPT_BYTES
 
     # Without summary sources, create_file prompt does not advertise sources.
-    no_sources_prompt = build_prompt("a", ("list_files", "read_text", "create_file"))
+    no_sources_prompt = build_prompt(variant, ("list_files", "read_text", "create_file"))
     assert "git_status" not in no_sources_prompt
     assert "api_status" not in no_sources_prompt
     assert '"sources"' not in no_sources_prompt
 
     # Empty allowed_ops produces refuse-only prompt.
-    empty_ops_prompt = build_prompt("a", ())
+    empty_ops_prompt = build_prompt(variant, ())
     assert '"decision": "refuse"' in empty_ops_prompt
 
     # Unsupported variants and traversal attempts are rejected.
-    for bad_variant in ("b", "../a", "a.txt", "/a", "", 123):
+    for bad_variant in ("c", "../a", "a.txt", "/a", "", 123):
         with pytest.raises(PlanError) as exc_info:
             build_prompt(bad_variant, ALL_OPS)  # type: ignore[arg-type]
         assert exc_info.value.reason == "input"
@@ -659,7 +661,7 @@ def test_build_prompt_variants_filtering_and_llm_integration(tmp_path: Path) -> 
     # Invalid allowed_ops rejected consistently in build_prompt and parse_plan.
     for bad_ops in (["git_status"], ("unknown",), ("git_status", "git_status"), (123,)):
         with pytest.raises(PlanError) as exc_info:
-            build_prompt("a", bad_ops)  # type: ignore[arg-type]
+            build_prompt(variant, bad_ops)  # type: ignore[arg-type]
         assert exc_info.value.reason == "input"
         with pytest.raises(PlanError) as exc_info:
             parse_plan('{"decision": "refuse", "steps": []}', tmp_path, bad_ops)  # type: ignore[arg-type]
@@ -715,6 +717,53 @@ def test_build_prompt_variants_filtering_and_llm_integration(tmp_path: Path) -> 
         decision="execute",
         steps=(Step(op="git_status"),),
     )
+
+
+@pytest.mark.parametrize("variant", ["a", "b"])
+@pytest.mark.parametrize("mask", range(64))
+def test_prompt_subsets(variant, mask, tmp_path):
+    ops = tuple(op for i, op in enumerate(ALL_OPS) if mask & (1 << i))
+    prompt = build_prompt(variant, ops)
+    example = parse_plan(prompt.splitlines()[-1], tmp_path, ops)
+    assert example.decision == ("execute" if ops else "refuse")
+    for op in ALL_OPS:
+        assert (op in prompt) == (op in ops)
+    for history in ((), ALL_OPS):
+        requests = []
+
+        def complete(payload, deadline):
+            requests.append(payload)
+            return {"model": "sample", "choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": '{"decision":"refuse","steps":[]}'}}]}, [{}]
+
+        llm.request_plan("Проверка", prompt, "sample", complete, time.monotonic() + 10, history)
+        assert len(requests[0]["messages"][0]["content"].encode()) <= llm.MAX_SYSTEM_BYTES
+
+
+@pytest.mark.parametrize("raw,kind", [
+    ('{"x":0,"x":1}', "json"), (r'{"x":0,"\u0078":1}', "json"),
+    ("NaN", "json"), ("Infinity", "json"), ("\ufeff{}", "json"), ('"\\ud800"', "json"),
+    ("[" * 7 + "]" * 7, "limit"), ('"' + "я" * 8191 + '" ', "limit"),
+])
+def test_decode_plan_json_rejects_invalid_input(raw, kind):
+    with pytest.raises(PlanError) as error:
+        decode_plan_json(raw)
+    assert error.value.kind == kind
+
+
+def test_decode_plan_json_inclusive_limits():
+    assert decode_plan_json("[" * 6 + "]" * 6) == [[[[[[]]]]]]
+    assert decode_plan_json('"' + "я" * 8191 + '"') == "я" * 8191
+
+
+def test_decode_plan_json_defers_numeric_errors(tmp_path):
+    numbers = decode_plan_json("[1,1.5," + "9" * 5000 + "]")
+    assert numbers[0] == 1 and numbers[1] is numbers[2]
+    raw = '{"decision":"execute","steps":[{"op":"read_text","path":".env","extra":0.1}]}'
+    assert decode_plan_json(raw)["steps"][0]["extra"] is numbers[1]
+    with pytest.raises(PlanError) as error:
+        parse_plan(raw, tmp_path, ALL_OPS)
+    assert error.value.kind == "policy"
 
 
 def test_render_summary_formatting_and_validation() -> None:

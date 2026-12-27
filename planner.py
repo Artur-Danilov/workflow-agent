@@ -37,6 +37,7 @@ _INVALID_NUMBER = object()
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _PROMPT_FILES: dict[str, Path] = {
     "a": _PROMPTS_DIR / "a.txt",
+    "b": _PROMPTS_DIR / "b.txt",
 }
 
 _OP_DESCRIPTIONS: dict[str, str] = {
@@ -277,6 +278,11 @@ def _validate_all_strings(value: Any) -> None:
             _validate_all_strings(item)
 
 
+def decode_plan_json(content: str) -> Any:
+    """Decode only. Fractional and oversized numbers stay marked until policy checks finish."""
+    return _strict_json_loads(content)
+
+
 def _strict_json_loads(content: str) -> Any:
     if not isinstance(content, str):
         raise PlanError("input", "Plan content must be a string", kind="input")
@@ -405,7 +411,7 @@ def parse_plan(content: str, root: Path, allowed_ops: tuple[str, ...]) -> Plan:
     except (TypeError, ValueError):
         raise PlanError("input", "Invalid workspace root", kind="input") from None
 
-    data = _strict_json_loads(content)
+    data = decode_plan_json(content)
     if not isinstance(data, dict):
         raise PlanError("schema", "Plan root must be a JSON object", kind="schema")
 

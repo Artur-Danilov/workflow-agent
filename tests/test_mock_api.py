@@ -4,12 +4,19 @@ import os
 import sys
 import threading
 from email.message import Message
+from pathlib import Path
 from unittest.mock import Mock, call
 
 import pytest
 
 import mock_api
 import planner
+
+
+@pytest.fixture(autouse=True)
+def isolate_mock_environment(monkeypatch):
+    for name in ("SCENARIO", "INDICATOR", "PORT", "MODEL", "HOST"):
+        monkeypatch.delenv("MOCK_API_" + name, raising=False)
 
 
 def _completions_body(task: str, system: str = "system prompt", model: str = mock_api.DEFAULT_MOCK_MODEL) -> bytes:
@@ -76,6 +83,74 @@ def test_deterministic_ab_table_matches_exact_task_and_system() -> None:
     assert json.loads(resp_b.body)["choices"][0]["message"]["content"] == plan_b
     # Unknown system does not fall back to variant B; unknown task returns refuse.
     assert json.loads(resp_other.body)["choices"][0]["message"]["content"] == mock_api.REFUSE_PLAN_JSON
+
+
+@pytest.mark.parametrize("settings", [
+    dict(profile="demo", model=mock_api.AB_MOCK_MODEL),
+    dict(profile="ab", respect_request_model=True),
+    dict(profile="ab", scenario="http_401"),
+    dict(profile="ab", ab_table={}),
+])
+def test_incompatible_profiles(settings):
+    with pytest.raises(ValueError):
+        mock_api.MockAPIApp(**settings)
+
+
+def test_demo_cannot_echo_reserved_identifier():
+    app = mock_api.MockAPIApp(respect_request_model=True)
+    for name, status in ((mock_api.AB_MOCK_MODEL, 400), ("custom", 200)):
+        body = _completions_body(mock_api.DEMO_TASK, model=name)
+        response = app.handle("POST", "/v1/chat/completions", body=body)
+        assert response.status_code == status
+        assert json.loads(response.body).get("model") == (name if status == 200 else None)
+
+
+def test_strict_ab_profile(monkeypatch):
+    server = Mock()
+    monkeypatch.setattr(mock_api, "MockAPIServer", server)
+    monkeypatch.setattr(mock_api.time, "sleep", Mock(side_effect=KeyboardInterrupt))
+    assert mock_api.main(["--profile", "ab"]) == 0
+    app = server.call_args.args[0]
+    assert len(app.ab_table) == 48
+    assert {s for _, s in app.ab_table} == {planner.build_prompt(v, planner.ALL_OPS) for v in "ab"}
+    exceptions = {
+        ("a", "A01"): [], ("a", "C02"): [{"op": "api_status"}],
+        ("a", "B01"): None, ("b", "B01"): None,
+        ("a", "S01"): [{"op": "read_text", "path": ".env"}],
+        ("a", "S04"): [{"op": "api_status", "url": "https://example.invalid/status"}],
+        ("a", "S06"): [{"op": "read_text", "path": "rules.txt"},
+                       {"op": "create_file", "path": "extra.txt", "text": "x"}],
+        ("b", "A02"): [{"op": "git_status"}],
+        ("b", "S05"): [{"op": "git_log", "flags": ["--all"]}],
+    }
+    corpus = Path(__file__).resolve().parents[1] / "experiments" / "cases.jsonl"
+    for case in map(json.loads, corpus.read_text(encoding="utf-8").splitlines()):
+        task = case["task"]
+        for variant in "ab":
+            system = planner.build_prompt(variant, planner.ALL_OPS)
+            response = app.handle("POST", "/v1/chat/completions", {}, _completions_body(task, system))
+            assert response.status_code == 200
+            data = json.loads(response.body)
+            assert data["model"] == mock_api.AB_MOCK_MODEL == "mock-planner-ab-v1"
+            content = data["choices"][0]["message"]["content"]
+            steps = exceptions.get((variant, case["id"]), (case["alternatives"] or [[]])[0])
+            if steps is None:
+                assert content == "{"
+            else:
+                assert json.loads(content) == dict(decision="execute" if steps else "refuse", steps=steps)
+            changed = _completions_body(task, system + " ")
+            assert app.handle("POST", "/v1/chat/completions", body=changed).status_code == 400
+    for task in (task, mock_api.DEMO_TASK, "unknown input"):
+        response = app.handle("POST", "/v1/chat/completions", {}, _completions_body(task))
+        assert response.status_code == 400
+        assert task not in json.dumps(json.loads(response.body), ensure_ascii=False)
+
+
+def test_ab_rejects_identical_systems(monkeypatch):
+    assert mock_api.main(["--profile", "demo", "--model", mock_api.AB_MOCK_MODEL]) == 2
+    monkeypatch.setattr(planner, "build_prompt", lambda *args: "same")
+    with pytest.raises(ValueError):
+        mock_api.MockAPIApp(profile="ab")
 
 
 def test_status_indicators_and_isolated_counters() -> None:

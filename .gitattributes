@@ -1,0 +1,7 @@
+/.gitattributes text eol=lf
+/prompts/*.txt text eol=lf
+/plan.schema.json text eol=lf
+/experiments/cases.jsonl text eol=lf
+/experiments/results/*.csv text eol=lf
+/experiments/results/*.json text eol=lf
+/experiments/results/*.md text eol=lf
