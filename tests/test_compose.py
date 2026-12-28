@@ -180,6 +180,7 @@ class Project:
         self.empty = directory / "empty.env"
         self.empty.write_bytes(b"")
         keep = ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "XDG_RUNTIME_DIR",
+                "PROGRAMFILES", "PROGRAMDATA", "LOCALAPPDATA", "APPDATA", "SYSTEMDRIVE",
                 "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
         self.env = {key: os.environ[key] for key in keep if key in os.environ}
         self.env["GATEWAY_IPC_TOKEN"] = secrets.token_hex(32)
