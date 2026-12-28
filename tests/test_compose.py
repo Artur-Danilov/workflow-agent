@@ -139,6 +139,28 @@ def test_compose_defaults():
         assert base.count(setting) == 3
 
 
+def compose_environment(environment):
+    # После слияния файлов config --no-interpolate может вернуть список.
+    if isinstance(environment, dict):
+        return environment
+    assert isinstance(environment, list)
+    result = {}
+    for entry in environment:
+        assert isinstance(entry, str)
+        name, separator, value = entry.partition("=")
+        assert name
+        result[name] = value if separator else None
+    return result
+
+
+def test_compose_environment():
+    entries = ["AGENT_MODE=mock", "HTTP_PROXY=", "LLM_API_KEY", "TOKEN=a=b", "AGENT_MODE=live"]
+    expected = {"AGENT_MODE": "live", "HTTP_PROXY": "", "LLM_API_KEY": None, "TOKEN": "a=b"}
+    assert compose_environment(entries) == expected
+    assert compose_environment(expected) == expected
+    assert compose_environment(entries[::-1])["AGENT_MODE"] == "mock"
+
+
 # Интеграционные проверки Linux-контейнеров
 
 docker_test = pytest.mark.skipif(
@@ -268,6 +290,8 @@ def test_config(tmp_path, live):
         config = json.loads(raw)
         services = config["services"]
         assert set(services) == ({"gateway", "agent"} if live else set(LIMITS))
+        for spec in services.values():
+            spec["environment"] = compose_environment(spec["environment"])
         agent, gateway = services["agent"], services["gateway"]
         assert agent["network_mode"] == "none" and not agent.get("networks")
         assert agent["depends_on"]["gateway"]["condition"] == "service_healthy"
