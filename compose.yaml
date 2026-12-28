@@ -1,0 +1,163 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-no-proxy: &no-proxy
+  HTTP_PROXY: ""
+  HTTPS_PROXY: ""
+  FTP_PROXY: ""
+  ALL_PROXY: ""
+  NO_PROXY: ""
+  http_proxy: ""
+  https_proxy: ""
+  ftp_proxy: ""
+  all_proxy: ""
+  no_proxy: ""
+
+services:
+  mock_api:
+    build: { context: ., target: mock_api }
+    profiles: ["mock"]
+    command: ["--profile", "${MOCK_API_PROFILE:-demo}"]
+    user: "10003:10010"
+    init: true
+    stop_signal: SIGINT
+    restart: "no"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"]
+    logging: *logging
+    cpus: 0.25
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 16
+    networks: ["mock_internal"]
+    environment:
+      <<: *no-proxy
+      MOCK_API_HOST: "0.0.0.0"
+      MOCK_API_PORT: "18080"
+      TMPDIR: "/tmp"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -B
+        - -c
+        - |
+          import http.client, json, sys
+          conn = http.client.HTTPConnection("127.0.0.1", 18080, timeout=1)
+          conn.request("GET", "/health")
+          response = conn.getresponse()
+          sys.exit(0 if response.status == 200 and json.loads(response.read(256)) == {"status": "ok"} else 1)
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 1s
+
+  gateway:
+    build: { context: ., target: gateway }
+    depends_on:
+      mock_api:
+        condition: service_healthy
+    user: "10002:10010"
+    init: true
+    stop_signal: SIGINT
+    restart: "no"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"]
+    logging: *logging
+    cpus: 0.5
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 32
+    networks: ["mock_internal"]
+    volumes:
+      - type: volume
+        source: ipc
+        target: /run/ipc
+    environment:
+      <<: *no-proxy
+      GATEWAY_MODE: "mock"
+      GATEWAY_LISTEN: "unix:/run/ipc/gateway.sock"
+      GATEWAY_IPC_TOKEN: "${GATEWAY_IPC_TOKEN:?GATEWAY_IPC_TOKEN is required}"
+      GATEWAY_ALLOWED_PEER_UID: "10001"
+      LLM_API_URL: "http://mock_api:18080/v1/chat/completions"
+      STATUS_API_URL: "http://mock_api:18080/status"
+      TMPDIR: "/tmp"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -B
+        - -c
+        - |
+          import socket
+          with socket.socket(socket.AF_UNIX) as client:
+              client.settimeout(1)
+              client.connect("/run/ipc/gateway.sock")
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 1s
+
+  agent:
+    build: { context: ., target: agent }
+    depends_on:
+      gateway:
+        condition: service_healthy
+    network_mode: "none"
+    user: "10001:10010"
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 45s
+    restart: "no"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"]
+    logging: *logging
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 64
+    volumes:
+      - type: volume
+        source: workspace
+        target: /workspace
+      - type: volume
+        source: state
+        target: /state
+      - type: volume
+        source: ipc
+        target: /run/ipc
+        read_only: true
+        volume:
+          nocopy: true
+    environment:
+      <<: *no-proxy
+      AGENT_MODE: "mock"
+      AGENT_STATE_DIR: "/state"
+      MODEL_ID: "${MODEL_ID:-mock-planner-v1}"
+      GATEWAY_ENDPOINT: "unix:/run/ipc/gateway.sock"
+      GATEWAY_IPC_TOKEN: "${GATEWAY_IPC_TOKEN:?GATEWAY_IPC_TOKEN is required}"
+      TMPDIR: "/tmp"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+
+volumes:
+  workspace: {}
+  state: {}
+  ipc: {}
+
+networks:
+  mock_internal:
+    internal: true

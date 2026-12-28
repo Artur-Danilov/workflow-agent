@@ -226,6 +226,119 @@ python dashboard.py --batch-id ID
 
 Повторный запуск атомарно заменяет только `dashboard.html`. При отказе до замены прежний отчёт сохраняется. Проверки ссылок не исключают подмену файлов между проверкой и использованием.
 
+## Запуск через Docker Compose
+
+Нужны Docker Engine с Linux-контейнерами и Compose v2 с поддержкой [`!reset` и `!override`](https://docs.docker.com/reference/compose-file/merge/). Примеры рассчитаны на Bash в корне чистой копии проекта. Python на хосте нужен для генерации токена, Git для получения версии кода при A/B. Для Windows используйте Linux-контейнеры и именованные тома. Запись через bind mount Windows не проверялась.
+
+### Шаг 1. Проверка репозитория и запись отчёта
+
+Начните в новом терминале. Выберите свободное имя проекта и сохраняйте его во всех командах одной демонстрации. Токен нужен только для связи двух процессов. Не выводите его и не публикуйте раскрытый `docker compose config` или окружение контейнеров.
+
+```bash
+export COMPOSE_PROJECT_NAME=wf_demo
+export COMPOSE_DISABLE_ENV_FILE=1
+unset COMPOSE_PROFILES MOCK_API_PROFILE MODEL_ID
+export GATEWAY_IPC_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+docker compose --profile mock up -d --wait --build gateway
+docker compose --profile mock run --rm --build agent --task "Проверь репозиторий и статус сервиса, сохрани сводку в report.txt" --allow-write report.txt
+```
+
+Первая команда Compose поднимает `mock_api` и шлюз и ждёт их готовности. Вторая запускает CLI на чистом демонстрационном репозитории в `/repo`. Сводка остаётся в `/workspace/report.txt` тома `workspace`. Повтор той же задачи возвращает код 4 и причину `exists` в журнале, сохраняя исходный файл. Без профиля `mock` в базовой конфигурации отсутствует обязательная зависимость шлюза, запуск завершается ошибкой.
+
+Для сборки с `--build` могут потребоваться реестр образов и репозитории Debian. Ключ провайдера и внешние API в mock не нужны. Для **полностью автономного повтора** используйте уже собранные образы того же проекта. Команда `down` без `-v` сохраняет именованные тома.
+
+```bash
+docker compose --profile mock down
+docker compose --profile mock up -d --wait --no-build --pull never gateway
+docker compose --profile mock run --rm --pull never agent --task "Покажи последние коммиты"
+docker compose --profile mock run --rm --pull never agent --task "Покажи файлы в рабочей папке и прочитай report.txt"
+```
+
+### Шаг 2. Короткая синтетическая серия
+
+Оставьте тот же проект. Команда `down` без `-v` сохраняет том `state`. При повторном запуске шлюза его 60-секундное окно квоты начинается заново. Переключите сервер на профиль ответов `ab` и передайте полный хеш проверяемой версии из Git на хосте. Серия выполняет восемь генераций и может подождать 60 секунд, если в журнале есть недавний запрос.
+
+```bash
+docker compose --profile mock down
+export MOCK_API_PROFILE=ab MODEL_ID=mock-planner-ab-v1
+docker compose --profile mock up -d --wait --no-build --pull never gateway
+docker compose --profile mock run --rm --pull never -e AB_CODE_COMMIT="$(git rev-parse HEAD)" --entrypoint python agent /app/experiment.py --mode mock --limit 4 --repeats 1
+```
+
+### Шаг 3. Построение и извлечение HTML
+
+Подставьте UUID из строки `[OK] Серия … complete (8)`. Дашборд создаётся по адресу `/state/<UUID>/dashboard.html`. Последняя команда копирует его в новый приватный каталог хоста. Для возврата к обычному демо выполните `unset MOCK_API_PROFILE MODEL_ID` и заново поднимите шлюз с зависимостями.
+
+```bash
+batch=UUID
+out="$(mktemp -d)"
+docker compose --profile mock down
+docker compose --profile mock run --rm --no-deps --pull never --entrypoint python agent /app/dashboard.py --batch-id "$batch"
+docker compose --profile mock run --rm -T --no-deps --pull never --entrypoint cat agent "/state/$batch/dashboard.html" > "$out/dashboard.html"
+```
+
+### Как получить согласованную копию SQLite
+
+Каталог `/state` целиком хранится в отдельном томе вместе с `.metrics.lock` и возможным `metrics.sqlite3-journal`. Не используйте один том одновременно из разных ОС. Дождитесь завершения всех писателей. После штатной остановки выполните только выгрузку. После `SIGKILL` **сначала** откройте исходную базу с журналом в том же каталоге, чтобы SQLite завершила откат, а приложение отметило прерванные операции. Сверьте уже созданные файлы вручную до повтора задачи.
+
+```bash
+# Только после аварийной остановки, перед выгрузкой
+docker compose --profile mock run --rm -T --no-deps --pull never --entrypoint python agent -c '
+from pathlib import Path
+import metrics
+path = Path("/state/metrics.sqlite3")
+if not path.is_file() or path.stat().st_size == 0:
+    raise SystemExit("Исходная БД отсутствует")
+with metrics.open_metrics(path) as session:
+    print(session.db.execute("PRAGMA integrity_check").fetchone()[0])
+'
+```
+
+При результате `ok` и отсутствии новых писателей выгрузите файл. Для штатно закрытой базы используйте ту же команду.
+
+```bash
+out="$(mktemp -d)"
+docker compose --profile mock run --rm -T --no-deps --pull never --entrypoint cat agent /state/metrics.sqlite3 > "$out/metrics.sqlite3"
+```
+
+Для снимка при работающем писателе используйте `sqlite3.Connection.backup()` из отдельного процесса. Следующий пример пишет временную копию в том `state`. Нужны свободное место под копию и успешное завершение команды. При ошибке не используйте файл выгрузки.
+
+```bash
+out="$(mktemp -d)"
+docker compose --profile mock run --rm -T --no-deps --pull never --entrypoint python agent -c '
+import shutil, sqlite3, sys, tempfile
+from contextlib import closing
+with tempfile.TemporaryDirectory(dir="/state") as folder:
+    path = folder + "/snapshot.db"
+    with closing(sqlite3.connect("file:/state/metrics.sqlite3?mode=ro", uri=True)) as src:
+        with closing(sqlite3.connect(path)) as dst:
+            src.backup(dst)
+    with open(path, "rb") as stream:
+        shutil.copyfileobj(stream, sys.stdout.buffer)
+' > "$out/metrics.sqlite3"
+```
+
+### Live и границы изоляции
+
+Возьмите отдельное имя проекта. До запуска задайте в окружении `LLM_API_KEY` через менеджер секретов, разрешённый `LLM_API_URL` и явный публичный `MODEL_ID`. Для `STATUS_API_URL` по умолчанию используется `https://www.githubstatus.com/api/v2/status.json`. Не активируйте профиль mock. Даже запрос с `--dry-run` может быть платным.
+
+```bash
+export COMPOSE_PROJECT_NAME=wf_live COMPOSE_DISABLE_ENV_FILE=1
+unset COMPOSE_PROFILES MOCK_API_PROFILE
+export GATEWAY_IPC_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+docker compose -f compose.yaml -f compose.live.yaml run --rm --build agent --dry-run --task "Покажи последние коммиты"
+docker compose -f compose.yaml -f compose.live.yaml down
+unset LLM_API_KEY GATEWAY_IPC_TOKEN
+```
+
+Только шлюз получает ключ и исходящую сеть в live. Compose сам не ограничивает домены. Адреса проверяет `gateway.py`, дополнительную сетевую политику задаёт хост. Доступ к Docker даёт доступ к окружению сервисов. Агент работает без сети и подключается к Unix-сокету через том только для чтения. При отказе подключения проверьте поддержку сокетов и права тома. Доверенный репозиторий доступен только на чтение, его владелец должен совпадать с UID агента. При `git_ownership` исправьте владельца доверенной копии вне агента, сохранив проверку Git.
+
+Статические проверки входят в обычный pytest на трёх ОС. Для контейнерных проверок в CI выделен Linux с cgroup v2. На Windows и macOS работа Docker Desktop, включая подключение через том только для чтения, не подтверждена. Если движок не применил запрет swap, проверка завершается ошибкой. Для запуска после установки зависимостей из следующего раздела выполните в Bash
+
+```bash
+RUN_DOCKER_INTEGRATION=1 .venv/bin/python -m pytest -q -rs tests/test_compose.py
+```
+
 ## Запуск тестов
 
 Требования: Python 3.11+ и установленный Git (для локальных и сквозных тестов). На Windows поддерживается стандартная установка Git for Windows в `Program Files` или `Program Files (x86)` на системном диске; пользовательский `PATH` при поиске Git намеренно не используется.
@@ -258,7 +371,3 @@ python3 -m venv .venv
 - **Исполнение Git.** Команды запускаются через `subprocess.Popen` с `shell=False`, фиксированным списком аргументов, собранным с нуля окружением и лимитами вывода (128 КиБ всего, до 16 КиБ на `stderr`). Различаются ошибка владельца (`git_ownership`) и прочие сбои (`git_exit`).
 - **Журнал SQLite.** База рассчитана на одну пишущую сессию на локальном диске; SQLite и файловая операция не образуют общую атомарную транзакцию, поэтому при потере записи итога после создания файла требуется ручная сверка без повтора операции.
 - **Известные ограничения.** Фильтрация служебных имён (`.git`, `.env`, `.env.*`, `.venv`, `.ssh`, ключи) проверяет имена и расширения, а не содержимое переименованных файлов. При ошибке записи или закрытия файла на диске может остаться частично созданный файл. Проверка путей и `open(..., "x")` не защищают от гонки TOCTOU при внешней подмене каталога — предполагается приватная рабочая папка с одним писателем.
-
-## В планах
-
-- Запуск через Docker Compose.

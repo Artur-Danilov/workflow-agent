@@ -45,3 +45,34 @@ jobs:
 
       - name: Run pytest
         run: ${{ matrix.venv-python }} -m pytest -q -rs
+
+  docker:
+    name: docker (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Create virtual environment
+        run: python -m venv .venv
+
+      - name: Install dev dependencies
+        run: .venv/bin/python -m pip install -r requirements-dev.txt
+
+      - name: Check container environment
+        run: |
+          docker --version
+          docker compose version
+          git --version
+          stat -fc %T /sys/fs/cgroup
+
+      - name: Run Docker integration tests
+        run: RUN_DOCKER_INTEGRATION=1 .venv/bin/python -m pytest -q -rs tests/test_compose.py

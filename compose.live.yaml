@@ -1,0 +1,19 @@
+services:
+  mock_api: !reset null
+
+  gateway:
+    depends_on: !reset {}
+    networks: !override ["egress"]
+    environment:
+      GATEWAY_MODE: "live"
+      LLM_API_URL: "${LLM_API_URL:?LLM_API_URL is required}"
+      STATUS_API_URL: "${STATUS_API_URL:-https://www.githubstatus.com/api/v2/status.json}"
+      LLM_API_KEY: "${LLM_API_KEY:?LLM_API_KEY is required}"
+
+  agent:
+    environment:
+      AGENT_MODE: "live"
+      MODEL_ID: "${MODEL_ID:?MODEL_ID is required}"
+
+networks:
+  egress: {}
