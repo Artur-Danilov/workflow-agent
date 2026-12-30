@@ -1,6 +1,9 @@
 /.gitattributes text eol=lf
 /.dockerignore text eol=lf
 /README.md text eol=lf
+/docs/*.md text eol=lf
+*.png binary
+*.pdf binary
 *.py text eol=lf
 Dockerfile* text eol=lf
 *.yaml text eol=lf

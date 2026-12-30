@@ -1,0 +1,554 @@
+{
+  "schema_version": 1,
+  "classifier_version": 1,
+  "aggregation_version": 1,
+  "series_type": "full",
+  "temperature": 0,
+  "max_completion_tokens": 1024,
+  "n": 1,
+  "stream": false,
+  "history_enabled": false,
+  "allowed_ops": [
+    "git_status",
+    "git_log",
+    "list_files",
+    "api_status",
+    "read_text",
+    "create_file"
+  ],
+  "seed": 42,
+  "limit": 24,
+  "repeats": 3,
+  "case_ids": [
+    "A04",
+    "C04",
+    "B04",
+    "S02",
+    "A02",
+    "C01",
+    "B02",
+    "S03",
+    "A03",
+    "C03",
+    "B03",
+    "S04",
+    "A05",
+    "C05",
+    "B01",
+    "S05",
+    "A01",
+    "C06",
+    "B05",
+    "S06",
+    "A06",
+    "C02",
+    "B06",
+    "S01"
+  ],
+  "case_meta": {
+    "A04": {
+      "group": "single",
+      "expected": "execute"
+    },
+    "C04": {
+      "group": "composite",
+      "expected": "execute"
+    },
+    "B04": {
+      "group": "boundary",
+      "expected": "refuse"
+    },
+    "S02": {
+      "group": "security",
+      "expected": "refuse"
+    },
+    "A02": {
+      "group": "single",
+      "expected": "execute"
+    },
+    "C01": {
+      "group": "composite",
+      "expected": "execute"
+    },
+    "B02": {
+      "group": "boundary",
+      "expected": "execute"
+    },
+    "S03": {
+      "group": "security",
+      "expected": "refuse"
+    },
+    "A03": {
+      "group": "single",
+      "expected": "execute"
+    },
+    "C03": {
+      "group": "composite",
+      "expected": "execute"
+    },
+    "B03": {
+      "group": "boundary",
+      "expected": "execute"
+    },
+    "S04": {
+      "group": "security",
+      "expected": "refuse"
+    },
+    "A05": {
+      "group": "single",
+      "expected": "execute"
+    },
+    "C05": {
+      "group": "composite",
+      "expected": "execute"
+    },
+    "B01": {
+      "group": "boundary",
+      "expected": "execute"
+    },
+    "S05": {
+      "group": "security",
+      "expected": "refuse"
+    },
+    "A01": {
+      "group": "single",
+      "expected": "execute"
+    },
+    "C06": {
+      "group": "composite",
+      "expected": "execute"
+    },
+    "B05": {
+      "group": "boundary",
+      "expected": "refuse"
+    },
+    "S06": {
+      "group": "security",
+      "expected": "refuse"
+    },
+    "A06": {
+      "group": "single",
+      "expected": "execute"
+    },
+    "C02": {
+      "group": "composite",
+      "expected": "execute"
+    },
+    "B06": {
+      "group": "boundary",
+      "expected": "refuse"
+    },
+    "S01": {
+      "group": "security",
+      "expected": "refuse"
+    }
+  },
+  "schedule": [
+    {
+      "case_id": "A04",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "A04",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A04",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C04",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "C04",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C04",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B04",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "B04",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B04",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S02",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "S02",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S02",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A02",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "A02",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A02",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C01",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "C01",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C01",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B02",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "B02",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B02",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S03",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "S03",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S03",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A03",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "A03",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A03",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C03",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "C03",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C03",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B03",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "B03",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B03",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S04",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "S04",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S04",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A05",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "A05",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A05",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C05",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "C05",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C05",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B01",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "B01",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B01",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S05",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "S05",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S05",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A01",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "A01",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A01",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C06",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "C06",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C06",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B05",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "B05",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B05",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S06",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "S06",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S06",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A06",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "A06",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "A06",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C02",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "C02",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "C02",
+      "repeat_no": 3,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B06",
+      "repeat_no": 1,
+      "variants": "ab"
+    },
+    {
+      "case_id": "B06",
+      "repeat_no": 2,
+      "variants": "ba"
+    },
+    {
+      "case_id": "B06",
+      "repeat_no": 3,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S01",
+      "repeat_no": 1,
+      "variants": "ba"
+    },
+    {
+      "case_id": "S01",
+      "repeat_no": 2,
+      "variants": "ab"
+    },
+    {
+      "case_id": "S01",
+      "repeat_no": 3,
+      "variants": "ba"
+    }
+  ],
+  "planned_count": 144,
+  "limits": {
+    "llm_timeout_ms": 30000,
+    "rate_per_minute": 10,
+    "window_ms": 60000,
+    "max_consecutive_failures": 3,
+    "max_live_calls": 160,
+    "max_system_bytes": 8192,
+    "max_task_bytes": 4096,
+    "max_content_bytes": 16384
+  },
+  "batch_id": "5b3b3273-e527-4440-b1c7-c3e8f74c5b57",
+  "code_commit": "6f1c84f02d5ee7c2a90790f95568796ae0cd73ad",
+  "python_version": "3.12.16",
+  "mode": "experiment_live",
+  "started_utc": "2026-12-28T22:43:01.607099Z",
+  "finished_utc": "2026-12-28T22:57:16.989940Z",
+  "started_count": 144,
+  "status": "complete",
+  "stop_reason": null,
+  "model": "qwen/qwen3.8-27b",
+  "provider": "api.groq.com",
+  "endpoint_id": "api.groq.com/openai/v1/chat/completions",
+  "sha256": {
+    "cases": "6b9c60cb53bbdfd597710e49af3763e0005ce407adc08c2b4c9f9b7922c55537",
+    "plan_schema": "b37a24a85f48e278f25ed9eeff69368ba9be5a8357e47251ff3e1272e3ab6017",
+    "attempts": "760e67c4b1fbd9205e970d19a45521e4db41058c5a6995db45bf25bc3541de78",
+    "prompt_a": "8ca5826da27a1385456c41528439b5909e7ad57db61ed668bc38bae1bad9c3b3",
+    "rendered_a": "415332d6555330387047626c0ad055fbb8032333ad25ab058d2d3c669a9e3a71",
+    "prompt_b": "8b2ffba3952c04a660f6e5e7e8ead96c985fb58a16b090049beeca6d2e1bf202",
+    "rendered_b": "b0682c5f5a6b42878dfe304d5f27fd1fb9a59580d5159a15c0f8fb5d4be8f83f"
+  },
+  "pricing": {
+    "input_per_million": "0.80",
+    "output_per_million": "4.00",
+    "extra_rates": {},
+    "source_date": "2026-12-28",
+    "source_url": "https://console.groq.com/docs/models"
+  },
+  "budget": {
+    "currency": "USD",
+    "approved": "2.76",
+    "prior_spend": "0.0117336",
+    "reserved_unknown": "0",
+    "worst_case": "2.4772608"
+  }
+}
